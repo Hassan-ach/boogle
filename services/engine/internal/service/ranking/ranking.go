@@ -27,7 +27,9 @@ func (r RankingService) Rank(data *store.Data) ([]*model.Page, error) {
 
 	normalizeTFIDF(pages)
 
-	rankedPages, err := sort(pages, 0.5)
+	// RANKER_WEIGHT_TF weights the two signals. TF-IDF is 0..1 after normalizeTFIDF
+	// and PageRank is normalized separately, so neither dominates by scale alone.
+	rankedPages, err := sort(pages, r.conf.WeightTF)
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("failed to rank nodes: %w", err))
 	}

@@ -1,17 +1,19 @@
-import asyncio
 import json
 import logging
-import time
-from psql import get_graph_edges, persist_pagerank, NodeMapper
-from psql import initialize_connection_pool, close_connection_pool
-from page_rank import pagerank
-from idf import idf
-from dotenv import load_dotenv
+import asyncio
 import os
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
+import sys
+from dotenv import load_dotenv
+
+from psql import DatabaseManager
+from calculator import RankingCalculator
+from messaging import MessagingService
+
+logger = logging.getLogger(__name__)
+
 
 class JsonFormatter(logging.Formatter):
+
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "service": "ranking",
@@ -20,146 +22,154 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-
         if record.exc_info:
             payload["error"] = self.formatException(record.exc_info)
-
         return json.dumps(payload, ensure_ascii=True)
 
 
-def configure_logging() -> None:
-    if logging.getLogger().handlers:
-        return
-
-    handlers: list[logging.Handler] = [
-        logging.FileHandler("ranking.log"),
-        logging.StreamHandler(),
-    ]
-    formatter = JsonFormatter()
-
-    for handler in handlers:
-        handler.setFormatter(formatter)
-
-    logging.basicConfig(level=logging.INFO, handlers=handlers)
-
-logger = logging.getLogger(__name__)
+def run_on_startup_enabled() -> bool:
+    return os.getenv("RANKING_RUN_ON_STARTUP", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+    }
 
 
-def validate_environment():
-    """Validate that all required environment variables are set."""
-    required_vars = ['PG_HOST', 'PG_PORT', 'PG_DBNAME', 'PG_USER', 'PG_PASSWORD']
-    missing_vars = [var for var in required_vars if not os.getenv(var)]
-    
-    if missing_vars:
-        raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
-    
-    logger.info("Environment variables validated successfully")
+class RankingService:
 
+    def __init__(self):
+        self.db_manager = DatabaseManager(min_conn=2, max_conn=10)
+        self.calculator = RankingCalculator(self.db_manager)
+        self.messaging = MessagingService()
 
-async def run_pagerank():
-    try:
-        start_time = time.time()
-        logger.info("Starting PageRank calculation...")
-        m = NodeMapper()
-        edges = get_graph_edges(m)
-
-        if not edges:
-            logger.warning("No edges found in graph. Skipping PageRank calculation.")
+    @staticmethod
+    def configure_logging() -> None:
+        if logging.getLogger().handlers:
             return
 
-        pr = pagerank(edges)
-        persist_pagerank(m, pr)
-        
-        duration = time.time() - start_time
-        logger.info(f"PageRank calculation and persistence completed in {duration:.2f}s")
-    except Exception as e:
-        logger.error(f"PageRank job failed: {e}", exc_info=True)
+        # stdout is the container log stream and the only sink guaranteed writable;
+        # LOG_PATH opts into a file sink, and failure to open it is non-fatal.
+        handlers: list[logging.Handler] = [logging.StreamHandler()]
+        log_path = os.getenv("LOG_PATH")
+        if log_path:
+            try:
+                handlers.append(logging.FileHandler(log_path))
+            except OSError as exc:
+                print(
+                    f"ranking: cannot open LOG_PATH {log_path!r} ({exc}); "
+                    "logging to stdout only",
+                    file=sys.stderr,
+                )
+
+        formatter = JsonFormatter()
+        for handler in handlers:
+            handler.setFormatter(formatter)
+
+        logging.basicConfig(level=logging.INFO, handlers=handlers)
+
+    @staticmethod
+    def validate_environment() -> None:
+        database_url = os.getenv("DATABASE_URL")
+        if not database_url:
+            required_vars = [
+                "PG_HOST",
+                "PG_PORT",
+                "PG_DBNAME",
+                "PG_USER",
+                "PG_PASSWORD",
+            ]
+            missing_vars = [var for var in required_vars if not os.getenv(var)]
+            if missing_vars:
+                raise ValueError(
+                    "Missing DATABASE_URL or database environment variables: "
+                    f"{', '.join(missing_vars)}"
+                )
+
+        # Mirror broker_url_from_env: a URL is preferred, but the individual
+        # credentials are an accepted alternative and must not be rejected here
+        # after messaging has already accepted them.
+        broker_url = os.getenv("BROKER_URL") or os.getenv("RABBITMQ_URL")
+        if not broker_url:
+            user = os.getenv("RABBITMQ_USER") or os.getenv("RABBITMQ_DEFAULT_USER")
+            password = os.getenv("RABBITMQ_PASSWORD")
+            if password is None:
+                password = os.getenv("RABBITMQ_DEFAULT_PASS")
+            if not user or password is None:
+                raise ValueError(
+                    "Missing BROKER_URL/RABBITMQ_URL, or RABBITMQ_USER and "
+                    "RABBITMQ_PASSWORD"
+                )
+
+        logger.info("Environment variables validated successfully")
+
+    async def _initialize_db_with_retry(self, attempts: int = 5) -> None:
+        """Open the pool, retrying a database that is still starting.
+
+        Bounded attempts bridge a slow startup while `wait=True` keeps a bad DSN
+        fatal at boot instead of on the first query.
+        """
+        delay = 1.0
+        for attempt in range(1, attempts + 1):
+            try:
+                await self.db_manager.initialize()
+                return
+            except Exception as exc:
+                if attempt == attempts:
+                    logger.error(
+                        "Database connection pool failed after %d attempts: %s",
+                        attempts,
+                        exc,
+                    )
+                    raise
+                logger.warning(
+                    "Database connection pool failed (attempt %d/%d): %s; retrying in %.0fs",
+                    attempt,
+                    attempts,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+    async def start(self) -> None:
+        self.configure_logging()
+        load_dotenv()
+        self.validate_environment()
+
+        logger.info("Initializing Database Connection Pool...")
+        await self._initialize_db_with_retry()
+
+        self.messaging.register_pipeline_handler(self.calculator.run_pipeline)
+
+        # The startup run goes through the same lock as a threshold-triggered
+        # run, so the first confirmations cannot start a second pipeline
+        # concurrently.
+        if run_on_startup_enabled():
+            logger.info("Scheduling an initial ranking run")
+            self.messaging.trigger_pipeline(force=True)
+
+        logger.info("Starting Ranking Service FastStream Consumer...")
+        try:
+            await self.messaging.run()
+        finally:
+            await self.messaging.drain()
+            await self.db_manager.close()
 
 
-async def run_idf():
-    try:
-        start_time = time.time()
-        logger.info("Starting IDF calculation...")
-        idf()
-        
-        duration = time.time() - start_time
-        logger.info(f"IDF calculation completed in {duration:.2f}s")
-    except Exception as e:
-        logger.error(f"IDF job failed: {e}", exc_info=True)
-
-async def main():
-    configure_logging()
+def main():
     load_dotenv()
-    
-    # Validate environment variables
     try:
-        validate_environment()
-    except ValueError as e:
-        logger.error(f"Configuration error: {e}")
-        return
-    
-    # Initialize connection pool
-    try:
-        initialize_connection_pool(minconn=2, maxconn=10)
-    except Exception as e:
-        logger.error(f"Failed to initialize connection pool: {e}")
-        return
-    
-    pr_schedule = os.getenv("PR_SCHEDULE", "0 0 * * *")  
-    idf_schedule = os.getenv("IDF_SCHEDULE", "0 1 * * *")  
-    run_on_startup = os.getenv("BACK_LINKS_RUN_ON_STARTUP", "true").lower() == "true"
-
-    logger.info(f"Configuration: PR_SCHEDULE='{pr_schedule}', IDF_SCHEDULE='{idf_schedule}', RUN_ON_STARTUP={run_on_startup}")
-
-    if run_on_startup:
-        logger.info("Running initial calculations on startup...")
-        await run_pagerank()
-        await run_idf()
-
-    # scheduler = AsyncIOScheduler()
-    #
-    # scheduler.add_job(
-    #    run_pagerank,
-    #    trigger=CronTrigger.from_crontab(pr_schedule),
-    #    id='pagerank_job',
-    #    name='PageRank Calculation',
-    #    max_instances=1,
-    #    replace_existing=True
-    # )
-    #
-    # scheduler.add_job(
-    #     run_idf,
-    #     trigger=CronTrigger.from_crontab(idf_schedule),
-    #     id="idf_job",
-    #     name="IDF Calculation",
-    #     max_instances=1,
-    #     replace_existing=True
-    # )
-    #
-    # scheduler.start()
-    # logger.info(f"Scheduler started with PageRank schedule: '{pr_schedule}' and IDF schedule: '{idf_schedule}'")
-    # 
-    # # Keep running forever
-    # try:
-    #     while True:
-    #         await asyncio.sleep(3600)
-    # except asyncio.CancelledError:
-    #     logger.info("Shutting down...")
-    #     scheduler.shutdown()
-    #     close_connection_pool()
-
-
-
-
-if __name__ == "__main__":
-    try:
-        configure_logging()
-        logger.info("Starting ranking Service...")
-        asyncio.run(main())
+        service = RankingService()
+        service.configure_logging()
+        logger.info("Starting Ranking Service application...")
+        asyncio.run(service.start())
     except KeyboardInterrupt:
         logger.info("Service stopped by user")
     except Exception as e:
+        # A failed startup must exit nonzero so the supervisor restarts it.
         logger.error(f"Service failed with error: {e}", exc_info=True)
-    finally:
-        close_connection_pool()
+        sys.exit(1)
 
+
+if __name__ == "__main__":
+    main()

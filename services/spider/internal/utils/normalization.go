@@ -1,36 +1,21 @@
 package utils
 
 import (
-	"errors"
-	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
 var (
-	disallowPathPrefixes = []string{
-		"/login", "/logout", "/register", "/signup", "/password-reset",
-		"/account/", "/cart", "/checkout", "/order/", "/payment/",
-		"/search", "/filter/", "/admin/", "/dashboard/", "/settings/",
-		"/404", "/error/", "/maintenance", "/test/", "/print/", "/preview/", "/tag/",
-	}
-
+	// Pagination and sort parameters generate unbounded near-duplicate URLs for
+	// one page of content, so they are dropped during canonicalization instead of
+	// being crawled. The content parameter (id, p, article) is deliberately absent.
 	disallowQueryParams = []string{
 		"sort", "page", "filter", "q", "search",
-	}
-
-	skipFileExtensions = []string{
-		".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-		".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".msi", ".dmg", ".apk",
-		".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp", ".svg",
-		".mp3", ".wav", ".aac", ".ogg", ".flac",
-		".mp4", ".avi", ".mov", ".wmv", ".mkv", ".flv", ".webm",
-		".css", ".js", ".ico",
 	}
 
 	langSubdomainDomains = []string{
@@ -38,12 +23,22 @@ var (
 		"wikibooks.org",
 		"wikivoyage.org",
 	}
-	// Wiki-specific: blocks /Template:Foo/xx/, /Help:Bar/en/, etc.
-	wikiLangSubpageRE   = regexp.MustCompile(`(?i)/[a-z]{2,3}(-[a-z]{2,4})?/?$`)
-	wikiNoisyNamespaces = []string{"/Template:", "/Help:", "/Manual:", "/Extension:"}
+
+	languageSubtagRE = regexp.MustCompile(`^[a-z]{2,8}(-[a-z]{2,8}){0,2}$`)
 )
 
 func NormalizeUrl(raw string, baseHost string) (string, bool) {
+	return CanonicalizeUrl(raw, baseHost)
+}
+
+// CanonicalizeUrl reduces a URL to the single form the spider treats as "the
+// same page", which is what makes the visited set and the frontier deduplicate
+// work. Two links are the same page if they differ only in scheme, www, case,
+// default port, fragment, trailing slash or query-parameter order.
+//
+// The rewrite is aggressive on purpose: a crawler that treats /a and /a/ as
+// distinct pages fetches both and indexes duplicate content.
+func CanonicalizeUrl(raw string, baseHost string) (string, bool) {
 	if !utf8.ValidString(raw) || strings.HasPrefix(raw, "#") {
 		return "", false
 	}
@@ -53,76 +48,33 @@ func NormalizeUrl(raw string, baseHost string) (string, bool) {
 		return "", false
 	}
 
-	if shouldSkipByPath(u.Path) {
-		return "", false
+	hadTrailingSlash := strings.HasSuffix(u.Path, "/")
+	u.Path = path.Clean("/" + u.Path)
+	if u.Path == "/" {
+		u.Path = ""
 	}
 
-	if shouldSkipByExtension(u.Path) {
-		return "", false
-	}
-
-	if shouldSkipWikiLanguageSubpage(u.Path) {
-		return "", false
-	}
-
-	normalizeURLParts(u, baseHost)
-
+	normalizeURLParts(u, baseHost, hadTrailingSlash)
 	return u.String(), true
-}
-
-func shouldSkipByPath(path string) bool {
-	for _, prefix := range disallowPathPrefixes {
-		if path == prefix || strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func shouldSkipByExtension(path string) bool {
-	pathLower := strings.ToLower(path)
-	for _, ext := range skipFileExtensions {
-		if strings.HasSuffix(pathLower, ext) {
-			return true
-		}
-	}
-	return false
 }
 
 func isValidQueryParam(q string) bool {
 	return !slices.Contains(disallowQueryParams, q)
 }
 
-func shouldSkipWikiLanguageSubpage(path string) bool {
-	if !wikiLangSubpageRE.MatchString(path) {
-		return false
-	}
-	for _, ns := range wikiNoisyNamespaces {
-		if strings.Contains(path, ns) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeURLParts(u *url.URL, baseHost string) {
-	// Force HTTPS
+func normalizeURLParts(u *url.URL, baseHost string, hadTrailingSlash bool) {
 	u.Scheme = "https"
 
-	// Fill host if relative URL
 	if u.Host == "" && baseHost != "" {
 		u.Host = baseHost
 	}
 
-	// Clean host
 	u.Host = strings.TrimPrefix(strings.ToLower(u.Host), "www.")
 
 	forceEnglishSubdomain(u)
 
-	// Remove fragment
 	u.Fragment = ""
 
-	// Canonicalize query: sorted keys
 	if u.RawQuery != "" {
 		q := u.Query()
 		keys := make([]string, 0, len(q))
@@ -140,109 +92,67 @@ func normalizeURLParts(u *url.URL, baseHost string) {
 		u.RawQuery = sorted.Encode()
 	}
 
-	// Remove trailing slash
-	if len(u.Query()) == 0 &&
-		u.Path != "" &&
-		strings.HasSuffix(u.Path, "/") &&
-		!strings.Contains(u.Path, ".") {
-		u.Path = strings.TrimSuffix(u.Path, "/")
-	}
-}
-
-func NormalizeUrls(raws []string, baseHost string) []string {
-	result := make([]string, 0, len(raws))
-	for _, raw := range raws {
-		if norm, ok := NormalizeUrl(raw, baseHost); ok {
-			result = append(result, norm)
+	if hadTrailingSlash && u.Path != "" && !strings.HasSuffix(u.Path, "/") {
+		if len(u.Query()) > 0 || strings.Contains(u.Path, ".") {
+			u.Path += "/"
 		}
 	}
-	return result
 }
 
+// forceEnglishSubdomain rewrites fr.wikipedia.org to en.wikipedia.org, since
+// the index stores English only and the two are otherwise separate pages with
+// identical content. It is scoped to the Wikimedia hosts in langSubdomainDomains
+// rather than applied generally, because elsewhere a language subdomain is a
+// genuinely different site.
+//
+// The caller has already lowercased and stripped one leading www. The second
+// pass here is deliberate: it is what turns www.www.example.com into
+// example.com, which a single strip leaves as www.example.com.
 func forceEnglishSubdomain(u *url.URL) {
 	u.Host = strings.ToLower(u.Host)
 	u.Host = strings.TrimPrefix(u.Host, "www.")
 
-	// Only act on known wiki-family domains
-	isKnownLangDomain := false
 	for _, d := range langSubdomainDomains {
-		if strings.HasSuffix(u.Host, d) {
-			isKnownLangDomain = true
-			break
+		if u.Host == d || strings.HasSuffix(u.Host, "."+d) {
+			foldLangSubdomain(u)
+			return
 		}
 	}
-	if !isKnownLangDomain {
-		return
-	}
+}
 
+// foldLangSubdomain rewrites the leading label to "en" when it looks like a
+// language subtag.
+//
+// The label-boundary check in the caller is what keeps fr.notwikipedia.org out.
+// A bare strings.HasSuffix against the domain matches any host ending in those
+// characters, and that host belongs to someone else: folding it would merge two
+// unrelated sites into one host bucket in the visited set and the frontier.
+func foldLangSubdomain(u *url.URL) {
 	hostParts := strings.Split(u.Host, ".")
 	if len(hostParts) < 3 {
 		return
 	}
 
 	potentialLang := hostParts[0]
-	rest := strings.Join(hostParts[1:], ".")
-
 	if potentialLang == "en" {
-		return // already English
+		return
 	}
 
-	isLang := len(potentialLang) >= 2 && len(potentialLang) <= 5 &&
-		regexp.MustCompile(`^[a-z]+(-[a-z]+)?$`).MatchString(potentialLang)
-
-	if isLang {
-		u.Host = "en." + rest
+	if languageSubtagRE.MatchString(potentialLang) {
+		u.Host = "en." + strings.Join(hostParts[1:], ".")
 	}
 }
 
-func CheckURLExists(rawURL string) bool {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			return nil
-		},
-	}
-
-	resp, err := client.Head(rawURL)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	return resp.StatusCode >= 200 && resp.StatusCode < 400
+func NormalizeUrls(raws []string, baseHost string) []string {
+	return CanonicalizeUrls(raws, baseHost)
 }
 
-func ValidateLinks(links []string, disallowed []string) []string {
-	normUrls := NewSet[string]()
-	for _, x := range links {
-		ur, err := url.Parse(x)
-		if err != nil || isDisallowed(ur.Path, disallowed) {
-			continue
-		}
-		normUrls.Add(ur.String())
-	}
-	return normUrls.GetAll()
-}
-
-func isDisallowed(path string, disallowed []string) bool {
-	for _, d := range disallowed {
-		// detect if pattern looks like regex
-		if strings.ContainsAny(d, `.^$*+?[]|()`) {
-			matched, err := regexp.MatchString(d, path)
-			if err != nil {
-				continue
-			}
-			if matched {
-				return true
-			}
-		} else {
-			if strings.HasPrefix(path, d) {
-				return true
-			}
+func CanonicalizeUrls(raws []string, baseHost string) []string {
+	result := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		if norm, ok := CanonicalizeUrl(raw, baseHost); ok {
+			result = append(result, norm)
 		}
 	}
-	return false
+	return result
 }
