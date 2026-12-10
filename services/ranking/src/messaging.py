@@ -13,7 +13,6 @@ DEFAULT_CONFIRMATION_THRESHOLD = 100
 
 
 def broker_url_from_env() -> str:
-    """Build the broker URL from the environment, failing closed."""
     configured = os.getenv("BROKER_URL") or os.getenv("RABBITMQ_URL")
     if configured:
         return configured
@@ -27,8 +26,6 @@ def broker_url_from_env() -> str:
 
     host = os.getenv("RABBITMQ_HOST") or "localhost"
     port = os.getenv("RABBITMQ_PORT") or "5672"
-    # Credentials can contain ':' and '@', which would otherwise be parsed as
-    # URL structure rather than as part of the password.
     return (
         f"amqp://{quote(user, safe='')}:{quote(password, safe='')}"
         f"@{host}:{port}"
@@ -36,13 +33,6 @@ def broker_url_from_env() -> str:
 
 
 class MessagingService:
-    """Counts indexer confirmations and triggers IDF/PageRank when enough arrive.
-
-    The ranking service is a follower: it does not decide when the corpus has
-    changed enough to be worth rescoring. Instead it counts pages the indexer
-    reports as indexed and runs the pipeline every `max_indexer_pages` of them.
-    """
-
     def __init__(
         self,
         broker_url: Optional[str] = None,
@@ -81,8 +71,6 @@ class MessagingService:
         self._tasks: set = set()
 
         self.broker = RabbitBroker(self.broker_url)
-        # after_shutdown runs after FastStream stops the broker, including on
-        # SIGTERM (FastStream replaces any handler installed before run()).
         self.app = FastStream(self.broker, after_shutdown=[self.drain])
         self.queue = RabbitQueue(self.queue_name, durable=True)
         self._pipeline_handler: Optional[Callable[[], Awaitable[None]]] = None
@@ -118,12 +106,6 @@ class MessagingService:
             logger.error("Ranking task failed: %s", exc, exc_info=exc)
 
     def record_confirmation(self) -> bool:
-        """Count one indexed page. Returns True if a pipeline run was started.
-
-        The counter is deliberately not reset here. It is reset by the run itself,
-        so a confirmation that arrives while a run is in flight still counts
-        towards the next threshold instead of being lost.
-        """
         self._indexer_pages += 1
 
         if self._stopping or self._indexer_pages < self.max_indexer_pages:
@@ -135,11 +117,6 @@ class MessagingService:
         return self.trigger_pipeline()
 
     def trigger_pipeline(self, force: bool = False) -> bool:
-        """Start a pipeline run unless one is already in flight.
-
-        `force` runs once regardless of the confirmation counter; the startup
-        run uses it so an empty corpus still gets scored.
-        """
         if self._stopping or self._pipeline_handler is None:
             return False
         if self._pipeline_running:
@@ -150,13 +127,6 @@ class MessagingService:
         return True
 
     async def _safe_run_pipeline(self, force: bool = False) -> None:
-        """Run the pipeline until the page counter drops below the threshold.
-
-        The counter is only consumed while the lock is held, so two runs cannot
-        both believe they are covering the same pages. When the lock is already
-        taken the run is skipped rather than queued: the pending run's loop will
-        notice the threshold is still met and pick up the slack itself.
-        """
         if self._job_lock.locked():
             logger.info(
                 "Ranking pipeline is already running. Skipping this run; the "
@@ -173,14 +143,10 @@ class MessagingService:
                     and (force or self._indexer_pages >= self.max_indexer_pages)
                 ):
                     force = False
-                    # Snapshot the batch so confirmations arriving during the run
-                    # stay counted for the next threshold.
                     batch = self._indexer_pages
                     try:
                         await self._pipeline_handler()
                     except Exception:
-                        # Leave the batch counted so the next confirmation
-                        # retries it instead of losing it permanently.
                         logger.exception(
                             "Ranking pipeline failed; the confirmation batch "
                             "stays pending"
@@ -204,12 +170,6 @@ class MessagingService:
         await self.app.run()
 
     async def stop(self) -> None:
-        """Ask FastStream's run loop to exit.
-
-        `app.stop()` only closes the broker; in faststream 0.7.7 the run loop is
-        released by `exit()`. FastStream then performs its own shutdown and calls
-        `drain` as an after_shutdown hook.
-        """
         self._stopping = True
         try:
             self.app.exit()
@@ -217,11 +177,6 @@ class MessagingService:
             logger.exception("Error while stopping the FastStream app")
 
     async def drain(self) -> None:
-        """Cancel in-flight pipeline work and wait for it to unwind.
-
-        Idempotent, and also called from `start()`'s finally so a broker crash
-        takes the same path as a clean signal.
-        """
         self._stopping = True
         tasks = [task for task in self._tasks if not task.done()]
         for task in tasks:
