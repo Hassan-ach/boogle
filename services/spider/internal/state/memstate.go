@@ -7,14 +7,9 @@ import (
 	"time"
 )
 
-// MemoryState is the in-process State implementation, used by tests and by
-// single-node runs. mu is not a RWMutex because expired() mutates the marker
-// maps it inspects, so even reads need the write lock.
 type MemoryState struct {
-	mu sync.Mutex
-
-	now func() time.Time
-
+	mu       sync.Mutex
+	now      func() time.Time
 	visited  map[string]struct{}
 	frontier map[string]float64
 	delayed  map[string]time.Time
@@ -23,13 +18,8 @@ type MemoryState struct {
 	markers  map[string]map[MarkerKind]time.Time
 	stats    map[string]map[Reason]int
 
-	// FailWith and FailOn are fault-injection hooks: FailWith fails every
-	// operation, FailOn fails the named ones. beginOp consults them so a test
-	// can exercise error paths without a broken Redis. Production leaves both
-	// nil/empty.
 	FailWith error
-
-	FailOn map[string]error
+	FailOn   map[string]error
 
 	closed bool
 }
@@ -78,9 +68,6 @@ func (m *MemoryState) begin() error {
 	return m.beginOp("")
 }
 
-// beginOp is the single gate every operation passes through. It must be called
-// while holding mu, because it reads FailWith, FailOn and closed. begin() is
-// the same gate for operations that need no named fault.
 func (m *MemoryState) beginOp(op string) error {
 	if m.FailWith != nil {
 		return m.FailWith
@@ -94,9 +81,6 @@ func (m *MemoryState) beginOp(op string) error {
 	return nil
 }
 
-// expired reports whether a marker has lapsed, deleting it as a side effect so
-// the map cannot grow without bound. Callers hold mu; a true return means the
-// marker is gone, not merely due for deletion.
 func (m *MemoryState) expired(host string, kind MarkerKind) bool {
 	set, ok := m.markers[host]
 	if !ok {
@@ -318,8 +302,6 @@ func (m *MemoryState) SaveHostState(ctx context.Context, host string, st HostSta
 	return nil
 }
 
-// carryCountersFrom moves the counter-owned fields across from the stored record.
-// See State.SaveHostState for why a whole-struct assignment is not safe here.
 func (h *HostState) carryCountersFrom(stored HostState) {
 	h.PagesCrawled = stored.PagesCrawled
 	h.ConsecFailures = stored.ConsecFailures
@@ -489,11 +471,7 @@ func (m *MemoryState) Close() error {
 func (m *MemoryState) Stats(host string) map[Reason]int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[Reason]int, len(m.stats[host]))
-	for k, v := range m.stats[host] {
-		out[k] = v
-	}
-	return out
+	return copyMap(m.stats[host])
 }
 
 func (m *MemoryState) StatsTotal(host string) int {
@@ -509,11 +487,7 @@ func (m *MemoryState) StatsTotal(host string) int {
 func (m *MemoryState) Frontier() map[string]float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]float64, len(m.frontier))
-	for k, v := range m.frontier {
-		out[k] = v
-	}
-	return out
+	return copyMap(m.frontier)
 }
 
 func (m *MemoryState) FrontierOrder() []string {
@@ -539,19 +513,19 @@ func (m *MemoryState) frontierOrderLocked() []string {
 func (m *MemoryState) Delayed() map[string]time.Time {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]time.Time, len(m.delayed))
-	for k, v := range m.delayed {
-		out[k] = v
-	}
-	return out
+	return copyMap(m.delayed)
 }
 
 func (m *MemoryState) Visited() map[string]struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]struct{}, len(m.visited))
-	for k := range m.visited {
-		out[k] = struct{}{}
+	return copyMap(m.visited)
+}
+
+func copyMap[K comparable, V any](src map[K]V) map[K]V {
+	out := make(map[K]V, len(src))
+	for k, v := range src {
+		out[k] = v
 	}
 	return out
 }

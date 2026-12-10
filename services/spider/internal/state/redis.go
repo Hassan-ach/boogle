@@ -13,9 +13,6 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// RedisState is the durable State implementation. Everything that must be
-// atomic across several keys runs as a Lua script rather than a pipeline,
-// because a pipeline is not a transaction and can interleave with other clients.
 type RedisState struct {
 	conn   *redis.Client
 	keys   Keyspace
@@ -50,10 +47,7 @@ func (s *RedisState) MarkVisited(ctx context.Context, urls ...string) error {
 	if len(members) == 0 {
 		return nil
 	}
-	if err := s.conn.SAdd(ctx, s.keys.Visited(), members...).Err(); err != nil {
-		return fmt.Errorf("mark visited: %w", err)
-	}
-	return nil
+	return wrap(s.conn.SAdd(ctx, s.keys.Visited(), members...).Err(), "mark visited")
 }
 
 func (s *RedisState) IsVisited(ctx context.Context, url string) (bool, error) {
@@ -87,26 +81,22 @@ func (s *RedisState) EnqueueAt(ctx context.Context, url string, priority float64
 	if url == "" {
 		return nil
 	}
-	if err := s.conn.ZAdd(ctx, s.keys.Frontier(), redis.Z{
+	err := s.conn.ZAdd(ctx, s.keys.Frontier(), redis.Z{
 		Score:  priority,
 		Member: url,
-	}).Err(); err != nil {
-		return fmt.Errorf("enqueue at %.2f: %w", priority, err)
-	}
-	return nil
+	}).Err()
+	return wrap(err, "enqueue at %.2f", priority)
 }
 
 func (s *RedisState) EnqueueDelayed(ctx context.Context, url string, due time.Time) error {
 	if url == "" {
 		return nil
 	}
-	if err := s.conn.ZAdd(ctx, s.keys.Delayed(), redis.Z{
+	err := s.conn.ZAdd(ctx, s.keys.Delayed(), redis.Z{
 		Score:  float64(due.Unix()),
 		Member: url,
-	}).Err(); err != nil {
-		return fmt.Errorf("enqueue delayed until %s: %w", due.UTC().Format(time.RFC3339), err)
-	}
-	return nil
+	}).Err()
+	return wrap(err, "enqueue delayed until %s", due.UTC().Format(time.RFC3339))
 }
 
 func (s *RedisState) FrontierLen(ctx context.Context) (int64, error) {
@@ -164,10 +154,7 @@ func (s *RedisState) ClearURLState(ctx context.Context, url string) error {
 	if url == "" {
 		return nil
 	}
-	if err := s.conn.Del(ctx, s.keys.URLState(url)).Err(); err != nil {
-		return fmt.Errorf("clear url state: %w", err)
-	}
-	return nil
+	return wrap(s.conn.Del(ctx, s.keys.URLState(url)).Err(), "clear url state")
 }
 
 func (s *RedisState) HostState(ctx context.Context, host string) (HostState, error) {
@@ -227,13 +214,7 @@ func (s *RedisState) SaveHostState(ctx context.Context, host string, st HostStat
 		values[fieldSitemaps] = strings.Join(st.SiteMaps, "\n")
 	}
 
-	// HSet only touches the fields named above, so the counter-owned fields stay
-	// put. That is the behaviour MemoryState.SaveHostState has to match; see
-	// State.SaveHostState.
-	if err := s.conn.HSet(ctx, s.keys.HostState(host), values).Err(); err != nil {
-		return fmt.Errorf("save host state for %s: %w", host, err)
-	}
-	return nil
+	return wrap(s.conn.HSet(ctx, s.keys.HostState(host), values).Err(), "save host state for %s", host)
 }
 
 var recordSuccessScript = redis.NewScript(`
@@ -247,7 +228,7 @@ func (s *RedisState) RecordSuccess(ctx context.Context, host string, at time.Tim
 	if host == "" {
 		return nil
 	}
-	if err := recordSuccessScript.Run(ctx, s.conn,
+	err := recordSuccessScript.Run(ctx, s.conn,
 		[]string{s.keys.HostState(host)},
 		fieldPagesCrawled,
 		fieldFailures,
@@ -255,10 +236,8 @@ func (s *RedisState) RecordSuccess(ctx context.Context, host string, at time.Tim
 		at.Unix(),
 		fieldStatus,
 		StatusReady,
-	).Err(); err != nil {
-		return fmt.Errorf("record a success for %s: %w", host, err)
-	}
-	return nil
+	).Err()
+	return wrap(err, "record a success for %s", host)
 }
 
 func (s *RedisState) RecordFailure(ctx context.Context, host string) (int, error) {
@@ -313,10 +292,7 @@ func (s *RedisState) ResetWindow(ctx context.Context, host string, at time.Time)
 		fieldPagesCrawled, 0,
 		fieldWindowStart, at.Unix(),
 	).Err()
-	if err != nil {
-		return fmt.Errorf("reset window for %s: %w", host, err)
-	}
-	return nil
+	return wrap(err, "reset window for %s", host)
 }
 
 func (s *RedisState) Markers(ctx context.Context, host string) (map[MarkerKind]time.Duration, error) {
@@ -392,11 +368,14 @@ func (s *RedisState) CountReason(ctx context.Context, host string, reason Reason
 	if host == "" || reason == "" {
 		return nil
 	}
-	err := s.conn.HIncrBy(ctx, s.keys.Stats(host), string(reason), 1).Err()
-	if err != nil {
-		return fmt.Errorf("count %s for %s: %w", reason, host, err)
+	return wrap(s.conn.HIncrBy(ctx, s.keys.Stats(host), string(reason), 1).Err(), "count %s for %s", reason, host)
+}
+
+func wrap(err error, format string, args ...any) error {
+	if err == nil {
+		return nil
 	}
-	return nil
+	return fmt.Errorf(format+": %w", append(args, err)...)
 }
 
 func atoiDefault(s string, def int) int {
@@ -586,13 +565,8 @@ func (s *RedisState) PromoteAllDue(ctx context.Context, now time.Time) (int, err
 	}
 }
 
-// Caps how many due entries one PromoteDelayed call may promote, so a large
-// backlog cannot hold Redis inside the Lua loop for an unbounded time.
 const maxPromotionsPerCall = 1_000_000
 
-// Batch sizes used when the caller does not name one. They are exported because
-// the crawler asks for a frontier read and a retry promotion in the same tick
-// and has to reason about the two limits together.
 const (
 	DefaultPopBatch     = 16
 	DefaultPromoteBatch = 100
@@ -634,19 +608,12 @@ func toInt(v any) int {
 	}
 }
 
-// DefaultRedisPrefix namespaces every key this package owns.
 const DefaultRedisPrefix = "boogle:spider"
 
-// Keyspace builds every Redis key the policy manager uses. It is a value type
-// with no behaviour beyond naming, so a test can construct one and assert
-// against real key strings without a Redis anywhere in sight.
 type Keyspace struct {
 	prefix string
 }
 
-// NewKeyspace returns a Keyspace for the given prefix, normalised. A trailing
-// colon is tolerated because SPIDER_REDIS_PREFIX is set by hand, and "boogle:
-// spider:" is an easy thing to type.
 func NewKeyspace(prefix string) Keyspace {
 	prefix = strings.TrimSpace(prefix)
 	prefix = strings.TrimRight(prefix, ":")
@@ -658,11 +625,7 @@ func NewKeyspace(prefix string) Keyspace {
 
 func (k Keyspace) Prefix() string { return k.prefix }
 
-// Every key below carries a hash tag: the {braced} segment Redis Cluster uses to
-// pick a slot. It keeps a host's state hash and its three TTL markers in one
-// slot, so a multi-key script stays legal if this cache is ever clustered. The
-// tag wraps the whole key, host included, so what is shared is the host's
-// identity and not a prefix common to every host.
+// Hash tags keep a host's state hash and its TTL markers in one Redis Cluster slot.
 func (k Keyspace) Frontier() string { return "{" + k.prefix + ":frontier}" }
 
 func (k Keyspace) Delayed() string { return "{" + k.prefix + ":delayed}" }
@@ -683,8 +646,6 @@ func (k Keyspace) HostMarker(host string, kind MarkerKind) string {
 	return k.hostTag(host) + ":" + suffix
 }
 
-// URLs are SHA-1 hashed because they are unbounded; hosts are only sanitized
-// because they are short and stay readable in redis-cli.
 func (k Keyspace) URLState(url string) string {
 	sum := sha1.Sum([]byte(url))
 	return "{" + k.prefix + ":url:" + hex.EncodeToString(sum[:]) + "}"
