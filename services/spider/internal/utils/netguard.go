@@ -7,9 +7,7 @@ import (
 	"time"
 )
 
-// PublicOnlyDialContext returns a dial function that refuses non-public addresses,
-// including internal services and cloud metadata endpoints. It resolves and dials
-// the same IP to avoid a DNS rebinding gap.
+// PublicOnlyDialContext refuses non-public addresses, dialing the same IP it resolved.
 func PublicOnlyDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dialer == nil {
 		dialer = &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
@@ -48,10 +46,6 @@ func PublicOnlyDialContext(dialer *net.Dialer) func(ctx context.Context, network
 	}
 }
 
-// IsPublicIP reports whether ip is a globally routable unicast address.
-//
-// `net.IP.IsPrivate` covers RFC 1918 and IPv6 ULA but not loopback, link-local,
-// CGNAT, benchmarking, reserved, or 0.0.0.0/8, so each is excluded explicitly.
 func IsPublicIP(ip net.IP) bool {
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() ||
 		ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
@@ -79,8 +73,6 @@ func IsPublicIP(ip net.IP) bool {
 		return true
 	}
 
-	// IPv6. IsPrivate covers fc00::/7; reject documentation and discard space
-	// explicitly. 2001:db8::/32 is documentation-only and never a real origin.
 	if len(ip) == net.IPv6len {
 		if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
 			return false
@@ -89,9 +81,6 @@ func IsPublicIP(ip net.IP) bool {
 			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 { // 100::/64 discard
 			return false
 		}
-		// Translation and transition ranges can carry an IPv4 destination, so
-		// accepting them would let 64:ff9b::7f00:1 reach 127.0.0.1 on a
-		// NAT64/6to4 network.
 		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b { // 64:ff9b::/96 NAT64
 			return false
 		}
