@@ -33,54 +33,37 @@ class RankingCalculator:
     def __init__(self, db_manager: DatabaseManager):
         self.db_manager = db_manager
 
-    @retry_on_db_error(max_retries=3, delay=1.0, backoff=2.0)
-    async def compute_idf(self) -> int:
+    async def _run(
+        self, sql: str, params: tuple | None = None, label: str = "ranking", unit: str = "rows"
+    ) -> int:
         start_time = time.time()
-        logger.info("Starting IDF calculation...")
-
+        logger.info(f"Starting {label} calculation...")
         async with self.db_manager.get_connection() as conn:
             try:
                 async with conn.cursor() as cursor:
-                    await cursor.execute(IDF_UPDATE_SQL)
+                    await cursor.execute(sql, params)
                     affected_rows = cursor.rowcount
-
                 await conn.commit()
-                duration = time.time() - start_time
                 logger.info(
-                    f"IDF updated for {affected_rows} words in {duration:.2f}s"
+                    f"{label} updated for {affected_rows} {unit} in {time.time() - start_time:.2f}s"
                 )
                 return affected_rows
             except Exception:
-                logger.exception("IDF calculation failed")
+                logger.exception(f"{label} calculation failed")
                 await conn.rollback()
                 raise
+
+    @retry_on_db_error(max_retries=3, delay=1.0, backoff=2.0)
+    async def compute_idf(self) -> int:
+        return await self._run(IDF_UPDATE_SQL, label="IDF", unit="words")
 
     @retry_on_db_error(max_retries=3, delay=1.0, backoff=2.0)
     async def update_pagerank(
         self, iterations: int = 20, damping_factor: float = 0.85
     ) -> int:
-        start_time = time.time()
-        logger.info("Starting PageRank calculation...")
-
-        async with self.db_manager.get_connection() as conn:
-            try:
-                async with conn.cursor() as cursor:
-                    await cursor.execute(
-                        PAGERANK_UPDATE_SQL,
-                        (iterations, damping_factor),
-                    )
-                    affected_rows = cursor.rowcount
-
-                await conn.commit()
-                duration = time.time() - start_time
-                logger.info(
-                    f"PageRank updated for {affected_rows} pages in {duration:.2f}s"
-                )
-                return affected_rows
-            except Exception:
-                logger.exception("Failed to update PageRank values")
-                await conn.rollback()
-                raise
+        return await self._run(
+            PAGERANK_UPDATE_SQL, (iterations, damping_factor), "PageRank", "pages"
+        )
 
     async def run_pipeline(
         self, iterations: int = 20, damping_factor: float = 0.85

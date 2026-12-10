@@ -51,8 +51,7 @@ class MessagingService:
             self.max_indexer_pages = max_indexer_pages
         else:
             raw_threshold = os.getenv(
-                "RANKING_CONFIRMATION_THRESHOLD",
-                str(DEFAULT_CONFIRMATION_THRESHOLD),
+                "RANKING_CONFIRMATION_THRESHOLD", str(DEFAULT_CONFIRMATION_THRESHOLD)
             )
             try:
                 self.max_indexer_pages = int(raw_threshold)
