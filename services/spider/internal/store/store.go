@@ -13,9 +13,6 @@ import (
 	"github.com/Hassan-ach/boogle/services/spider/internal/utils"
 )
 
-// Cache is the Redis connection the store holds open. Host state and the
-// frontier live under state.RedisState's keys, so all this has to do is share
-// the pool and close it.
 type Cache interface {
 	Close()
 }
@@ -45,17 +42,13 @@ func NewStore(conf config.StoreConfig, log *utils.Logger, cache Cache, st state.
 	}
 }
 
-// Persist writes a page and its edges. The error is part of the contract: a
-// non-nil page id is not proof of a commit, because it is assigned before the
-// transaction commits.
 func (s *Store) Persist(ctx context.Context, page *entity.Page) (uuid.UUID, error) {
 	s.log.Info("Persisting page data", "url", page.URL)
 	pageID, err := s.persistPage(ctx, page)
 	if err != nil {
 		s.log.Error("persist page data", "url", page.URL, "error", err)
-		return pageID, err
 	}
-	return pageID, nil
+	return pageID, err
 }
 
 func (s *Store) persistPage(ctx context.Context, page *entity.Page) (pageID uuid.UUID, err error) {
@@ -63,8 +56,6 @@ func (s *Store) persistPage(ctx context.Context, page *entity.Page) (pageID uuid
 
 	var pageURLID string
 
-	// One transaction for the page, links and edges: a page without its graph
-	// edges is incomplete for PageRank.
 	if err = s.db.WithTx(ctx, func(tx *sql.Tx) error {
 		pageID, pageURLID, err = s.db.InsertPage(ctx, tx, page)
 		if err != nil {
@@ -80,12 +71,10 @@ func (s *Store) persistPage(ctx context.Context, page *entity.Page) (pageID uuid
 		toURLIDs := make([]string, 0, len(page.Links))
 		for _, link := range page.Links {
 			if link == page.URL {
-				// A self-link is not an edge PageRank should see.
 				continue
 			}
 			id, ok := linkIDs[link]
 			if !ok {
-				// A missing id would leave the link graph incomplete, so fail here.
 				return fmt.Errorf("no url id for admitted link %q", link)
 			}
 			toURLIDs = append(toURLIDs, id)
@@ -110,8 +99,7 @@ func (s *Store) Init(starters []string) error {
 		return fmt.Errorf("read frontier length: %w", err)
 	}
 	if queued > 0 {
-		s.log.Info("frontier already has work; not seeding",
-			"queued", queued, "starters", len(starters))
+		s.log.Info("frontier already has work; not seeding", "queued", queued, "starters", len(starters))
 		return nil
 	}
 
