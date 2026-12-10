@@ -113,10 +113,6 @@ func getMetaContent(n *html.Node) string {
 	return ""
 }
 
-// sameHost reports whether raw is an absolute HTTP(S) URL on the same host as
-// base. Used to keep a cross-origin `og:url` out of a page's metadata: it cannot
-// change storage identity any more, but it must not be presented as this page's
-// canonical address either.
 func sameHost(base *url.URL, raw string) bool {
 	if base == nil {
 		return false
