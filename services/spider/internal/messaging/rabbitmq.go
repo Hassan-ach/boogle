@@ -44,7 +44,6 @@ func NewRabbitMQ(conf *config.RabbitMqConfig, log *utils.Logger) (*RabbitMQ, err
 	return mq, nil
 }
 
-// ensureConn returns a live connection, redialing when the cached one is closed.
 func (m *RabbitMQ) ensureConn() (*amqp.Connection, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -71,9 +70,7 @@ func (m *RabbitMQ) NewMessagingChannel() (MessagingChannel, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RabbitMQChannel{
-		channel: ch,
-	}, nil
+	return &RabbitMQChannel{channel: ch}, nil
 }
 
 func (m *RabbitMQ) Close() {
@@ -85,22 +82,14 @@ func (m *RabbitMQ) Close() {
 	}
 }
 
-// Publish sends one indexer job as a persistent message and waits for the broker's
-// confirm. Callers retire the URL only after this returns nil: a plain publish
-// returning nil only means the bytes reached the socket.
+// Publish sends one indexer job and waits for the broker's confirm.
 func (m *RabbitMQChannel) Publish(ctx context.Context, queueName string, body []byte) error {
 	if err := m.enableConfirms(); err != nil {
 		return err
 	}
 
-	// mandatory=true makes an unroutable message come back as a basic.return
-	// instead of a plain ack. Without it, a renamed or deleted queue produced a
-	// confirmed publish and a job that existed nowhere.
 	confirmation, err := m.channel.PublishWithDeferredConfirm(
-		"",
-		queueName,
-		true,
-		false,
+		"", queueName, true, false,
 		amqp.Publishing{
 			ContentType:  "application/json",
 			DeliveryMode: amqp.Persistent,
@@ -119,8 +108,6 @@ func (m *RabbitMQChannel) Publish(ctx context.Context, queueName string, body []
 		return fmt.Errorf("waiting for the publish confirm: %w", err)
 	}
 
-	// The broker's return frame is dispatched before the ack on the same channel,
-	// so a returned message is already buffered here.
 	select {
 	case returned := <-m.returns:
 		return fmt.Errorf("the broker returned the indexer job: %d %s",
@@ -146,16 +133,7 @@ func (m *RabbitMQChannel) enableConfirms() error {
 }
 
 func (m *RabbitMQChannel) Consume(queueName string, handler func([]byte) error) error {
-	msgs, err := m.channel.Consume(
-		queueName,
-		"",
-		false,
-		false,
-		false,
-		false,
-		nil,
-	)
-
+	msgs, err := m.channel.Consume(queueName, "", false, false, false, false, nil)
 	if err != nil {
 		return err
 	}
@@ -178,27 +156,15 @@ func (m *RabbitMQ) DeclareQueue(queueName string) error {
 	}
 	defer ch.Close()
 
-	_, err = ch.QueueDeclare(
-		queueName,
-		true,
-		false,
-		false,
-		false,
-		nil,
-	)
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err = ch.QueueDeclare(queueName, true, false, false, false, nil)
+	return err
 }
 
 func (m *RabbitMQChannel) Close() {
 	m.channel.Close()
 }
 
-// getRabbitURL is the one place the password is handed to a client. It is a
-// URL, so the secret is unavoidably in the string: do not log the result.
+// getRabbitURL is the one place the password is handed to a client: do not log the result.
 func getRabbitURL(conf *config.RabbitMqConfig) string {
-	port := strconv.Itoa(conf.Port)
-	return "amqp://" + conf.User + ":" + conf.Password.Reveal() + "@" + conf.Host + ":" + port
+	return "amqp://" + conf.User + ":" + conf.Password.Reveal() + "@" + conf.Host + ":" + strconv.Itoa(conf.Port)
 }
