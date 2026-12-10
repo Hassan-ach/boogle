@@ -5,19 +5,10 @@ import (
 	"strings"
 )
 
-// RuleSet is the crawler's own hygiene table, applied after robots.txt has had
-// its say: paths that are never worth a fetch no matter what a site allows, and
-// file types that are never indexable.
-//
-// Query parameters are deliberately absent. utils.CanonicalizeUrl strips the
-// pagination and search params while canonicalizing, so they are already gone
-// by the time Admit evaluates a URL.
 type RuleSet struct {
 	DisallowPathPrefixes []string
-
-	SkipFileExtensions []string
-
-	WikiNoisyNamespaces []string
+	SkipFileExtensions   []string
+	WikiNoisyNamespaces  []string
 }
 
 var wikiLangSubpageRE = regexp.MustCompile(`(?i)/[a-z]{2,3}(-[a-z]{2,4})?/?$`)
@@ -42,10 +33,6 @@ func DefaultRules() RuleSet {
 	}
 }
 
-// rules is the effective table. A Config built by hand rather than by
-// DefaultConfig has no Rules at all, and an empty table disables every skip, so
-// that case falls back to the shipped rules. A Config that sets Rules to an
-// explicitly empty slice is respected as an intentional "skip nothing".
 func (m *PolicyManager) rules() RuleSet {
 	if m.cfg.Rules.isZero() {
 		return DefaultRules()
@@ -115,7 +102,6 @@ func IsEnglish(lang string) bool {
 type RobotsRules struct {
 	Allow    []string
 	Disallow []string
-
 	allow    []compiledRule
 	disallow []compiledRule
 }
