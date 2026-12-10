@@ -2,13 +2,11 @@ mod core;
 
 use crate::core::config::load_config;
 use crate::core::errors::AppError;
-use crate::core::indexer::Indexe;
-use crate::core::indexer::Indexer;
+use crate::core::indexer::{Indexe, Indexer};
 use crate::core::messaging::RabbitMQ;
 use crate::core::psql::Psql;
 use crate::core::utils::init_logger;
-use slog::error;
-use slog::info;
+use slog::{error, info};
 use std::process;
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -55,8 +53,6 @@ async fn main() -> Result<(), AppError> {
 
     token.cancel();
 
-    // Always drain both loops before exiting; the exit code still reports any
-    // loop failure so an orchestrator restarts the container.
     let mut had_error = false;
     match indexer_handle.await {
         Ok(Ok(())) => info!(log, "Indexer loop stopped"),
@@ -87,11 +83,8 @@ async fn main() -> Result<(), AppError> {
         Ok(_) => info!(log, "All indexer tasks completed"),
         Err(_) => {
             let still_running = indx.tasks.lock().await.len();
-            info!(
-                log,
-                "Timeout reached while waiting for indexer tasks to complete";
-                "still_running" => still_running
-            );
+            info!(log, "Timeout reached while waiting for indexer tasks to complete";
+                  "still_running" => still_running);
         }
     }
 
