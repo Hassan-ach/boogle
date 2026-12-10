@@ -5,6 +5,5 @@ type IndexerJob struct {
 }
 
 func NewIndexerJobPayload(pageId string) []byte {
-	jsonPayload := []byte(`{"page_id":"` + pageId + `"}`)
-	return jsonPayload
+	return []byte(`{"page_id":"` + pageId + `"}`)
 }
