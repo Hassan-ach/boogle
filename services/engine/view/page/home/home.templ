@@ -19,15 +19,8 @@ templ Show() {
                                 @component.SearchIcon("w-5 h-5")
                             </div>
 
-                            <input
-                                type="text"
-                                name="query"
-                                x-model="query"
-                                class="search-input-hero"
-                                placeholder="Search the web..."
-                                autocomplete="off"
-                                required
-                            />
+                            <input type="text" name="query" x-model="query" class="search-input-hero"
+                                placeholder="Search the web..." autocomplete="off" required />
 
                             <button type="button" class="clear-btn-right" @click="query = ''"  x-show="query.length > 0">
                                 @component.Xicon("w-5 h-5")

@@ -14,12 +14,6 @@ logger = logging.getLogger(__name__)
 
 
 def retry_on_db_error(max_retries: int = 3, delay: float = 1.0, backoff: float = 2.0):
-    """Retry a coroutine when the database connection fails.
-
-    ``max_retries`` counts retries after the first attempt. Only connection
-    errors are retried; other failures are raised immediately.
-    """
-
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
@@ -52,13 +46,6 @@ def retry_on_db_error(max_retries: int = 3, delay: float = 1.0, backoff: float =
 
 
 class DatabaseManager:
-    """Owns the shared connection pool.
-
-    A single pool per process, shared by the IDF and PageRank jobs. Call
-    ``initialize`` once at startup before use; the pool is created unopened so
-    the constructor cannot block on the database.
-    """
-
     def __init__(
         self,
         min_conn: int = 2,
@@ -71,7 +58,6 @@ class DatabaseManager:
         self._pool: Optional[AsyncConnectionPool] = None
 
     def _build_conninfo(self) -> str:
-        """Return the DSN from DATABASE_URL or PG_* variables, failing closed."""
         if self.connection_url:
             return self.connection_url
 
@@ -104,8 +90,6 @@ class DatabaseManager:
                 max_size=self.max_conn,
                 open=False,
             )
-            # wait=True surfaces a bad DSN here instead of reporting success and
-            # failing on the first query.
             await self._pool.open(wait=True)
             logger.info(
                 f"Database Connection pool opened ({self.min_conn}-{self.max_conn} connections)"
@@ -125,12 +109,6 @@ class DatabaseManager:
 
     @asynccontextmanager
     async def get_connection(self):
-        """Yield a connection and return it to the pool on exit.
-
-        Falls back to a direct connection when ``initialize`` was never called.
-        That fallback warns rather than raising: it keeps a caller that skipped
-        startup working, at the cost of a connection per call.
-        """
         if self._pool is None:
             logger.warning(
                 "Connection pool not initialized, creating direct connection"

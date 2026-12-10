@@ -3,9 +3,6 @@ import "github.com/Hassan-ach/boogle/services/engine/internal/model"
 import "github.com/Hassan-ach/boogle/services/engine/view/component"
 import "fmt"
 
-// All renders the inner content of #results. It is used for both the full page
-// and the htmx swap, because #results is the swap target and the response must
-// not contain a second element with that id.
 templ All(pages []*model.Page, totalResults int, totalPages int, currentPage int) {
     <main class="max-w-3xl">
         <div class="mb-4 text-sm text-gray-600">

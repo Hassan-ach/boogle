@@ -10,90 +10,55 @@ type Mapper[k comparable] interface {
 	GetValueByIndex(idx int) (k, bool)
 }
 
-type PageMapper struct {
-	index     map[uuid.UUID]int
-	reverse   []uuid.UUID
-	nextIndex int
-}
-
-func NewPageMapper() *PageMapper {
-	return &PageMapper{
-		index:     make(map[uuid.UUID]int),
-		reverse:   make([]uuid.UUID, 0, 1024),
-		nextIndex: 0,
-	}
-}
-
-func (m *PageMapper) MapValue(id uuid.UUID) {
-	if _, exists := m.index[id]; !exists {
-		m.index[id] = m.nextIndex
-		m.reverse = append(m.reverse, id)
-		m.nextIndex++
-	}
-}
-
-func (m PageMapper) GetIndex(id uuid.UUID) (int, bool) {
-	idx, ok := m.index[id]
-	return idx, ok
-}
-
-func (m PageMapper) GetValues() []uuid.UUID {
-	dst := make([]uuid.UUID, len(m.reverse))
-	copy(dst, m.reverse)
-	return dst
-}
-
-func (m PageMapper) GetSize() int {
-	return m.nextIndex
-}
-
-func (m PageMapper) GetValueByIndex(idx int) (uuid.UUID, bool) {
-	if idx < 0 || idx >= len(m.reverse) {
-		return uuid.Nil, false
-	}
-	return m.reverse[idx], true
-}
-
-type WordMapper struct {
-	index   map[string]int
-	reverse []string
+type mapper[T comparable] struct {
+	index   map[T]int
+	reverse []T
 	nextIdx int
 }
 
-func NewWordMapper() *WordMapper {
-	return &WordMapper{
-		index:   make(map[string]int),
-		reverse: make([]string, 0, 8),
-		nextIdx: 0,
-	}
+func newMapper[T comparable](capacity int) *mapper[T] {
+	return &mapper[T]{index: make(map[T]int), reverse: make([]T, 0, capacity)}
 }
 
-func (m *WordMapper) MapValue(word string) {
-	if _, exists := m.index[word]; !exists {
-		m.index[word] = m.nextIdx
-		m.reverse = append(m.reverse, word)
+func (m *mapper[T]) MapValue(id T) {
+	if _, exists := m.index[id]; !exists {
+		m.index[id] = m.nextIdx
+		m.reverse = append(m.reverse, id)
 		m.nextIdx++
 	}
 }
 
-func (m WordMapper) GetIndex(word string) (int, bool) {
-	idx, ok := m.index[word]
+func (m mapper[T]) GetIndex(id T) (int, bool) {
+	idx, ok := m.index[id]
 	return idx, ok
 }
 
-func (m WordMapper) GetValues() []string {
-	dst := make([]string, len(m.reverse))
+func (m mapper[T]) GetValues() []T {
+	dst := make([]T, len(m.reverse))
 	copy(dst, m.reverse)
 	return dst
 }
 
-func (m WordMapper) GetSize() int {
+func (m mapper[T]) GetSize() int {
 	return m.nextIdx
 }
 
-func (m WordMapper) GetValueByIndex(idx int) (string, bool) {
+func (m mapper[T]) GetValueByIndex(idx int) (T, bool) {
+	var zero T
 	if idx < 0 || idx >= len(m.reverse) {
-		return "", false
+		return zero, false
 	}
 	return m.reverse[idx], true
+}
+
+type PageMapper = mapper[uuid.UUID]
+
+type WordMapper = mapper[string]
+
+func NewPageMapper() *PageMapper {
+	return newMapper[uuid.UUID](1024)
+}
+
+func NewWordMapper() *WordMapper {
+	return newMapper[string](8)
 }

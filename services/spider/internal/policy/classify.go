@@ -37,8 +37,6 @@ func categorize(out Outcome, cfg *Config) (ActionKind, Reason) {
 		return ActPermanent, ReasonRedirectLoop
 	}
 	if errors.Is(out.Err, utils.ErrRedirectScheme) {
-		// A redirect to ftp:// or file:// fails identically on every attempt;
-		// retrying it costs the full URL budget for no chance of success.
 		return ActPermanent, ReasonNonHTTPScheme
 	}
 	if cfg.MaxRedirects > 0 && out.Redirects > cfg.MaxRedirects {
@@ -62,9 +60,6 @@ func categorize(out Outcome, cfg *Config) (ActionKind, Reason) {
 	return ActBackoff, ReasonTimeout
 }
 
-// categorizeStatus decides from the status code alone. A 2xx is only accepted
-// after the body-size and content-type gates pass, so those two checks belong
-// inside the success branch rather than before the switch.
 func categorizeStatus(out Outcome, cfg *Config) (ActionKind, Reason) {
 	code := out.StatusCode
 
@@ -113,11 +108,6 @@ func categorizeStatus(out Outcome, cfg *Config) (ActionKind, Reason) {
 	}
 }
 
-// categorizeError maps a transport failure to a retry decision. Each TLS error
-// type is matched twice, in value and pointer form, because net/http and crypto
-// tls return whichever one the failing layer produced and errors.As needs both
-// target types to see them. The final fallback is ActBackoff, so an
-// unrecognised error never permanently retires a URL.
 func categorizeError(err error) (ActionKind, Reason) {
 	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) {
 		return ActBackoff, ReasonTimeout
@@ -128,40 +118,15 @@ func categorizeError(err error) (ActionKind, Reason) {
 		return ActBackoff, ReasonDNSFailure
 	}
 
-	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuthority) {
-		return ActBackoff, ReasonTLSError
-	}
-	var pUnknown *x509.UnknownAuthorityError
-	if errors.As(err, &pUnknown) {
-		return ActBackoff, ReasonTLSError
-	}
-	var certInvalid x509.CertificateInvalidError
-	if errors.As(err, &certInvalid) {
-		return ActBackoff, ReasonTLSError
-	}
-	var pCertInvalid *x509.CertificateInvalidError
-	if errors.As(err, &pCertInvalid) {
-		return ActBackoff, ReasonTLSError
-	}
-	var hostnameMismatch x509.HostnameError
-	if errors.As(err, &hostnameMismatch) {
-		return ActBackoff, ReasonTLSError
-	}
-	var pHostMismatch *x509.HostnameError
-	if errors.As(err, &pHostMismatch) {
-		return ActBackoff, ReasonTLSError
-	}
-	var recordHeader tls.RecordHeaderError
-	if errors.As(err, &recordHeader) {
-		return ActBackoff, ReasonTLSError
-	}
-	var pRecordHeader *tls.RecordHeaderError
-	if errors.As(err, &pRecordHeader) {
-		return ActBackoff, ReasonTLSError
-	}
-	var certVerify *tls.CertificateVerificationError
-	if errors.As(err, &certVerify) {
+	if asErr[x509.UnknownAuthorityError](err) ||
+		asErr[*x509.UnknownAuthorityError](err) ||
+		asErr[x509.CertificateInvalidError](err) ||
+		asErr[*x509.CertificateInvalidError](err) ||
+		asErr[x509.HostnameError](err) ||
+		asErr[*x509.HostnameError](err) ||
+		asErr[tls.RecordHeaderError](err) ||
+		asErr[*tls.RecordHeaderError](err) ||
+		asErr[*tls.CertificateVerificationError](err) {
 		return ActBackoff, ReasonTLSError
 	}
 
@@ -181,6 +146,11 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+func asErr[T error](err error) bool {
+	var target T
+	return errors.As(err, &target)
+}
+
 func acceptableContentType(ct string) bool {
 	if ct == "" {
 		return true
@@ -195,7 +165,7 @@ func acceptableContentType(ct string) bool {
 	return false
 }
 
-func retryAfterFor(reason Reason, attempts int, cfg *Config) (d time.Duration) {
+func retryAfterFor(reason Reason, attempts int, cfg *Config) time.Duration {
 	switch reason {
 	case ReasonDNSFailure, ReasonConnectionRefused, ReasonTLSError:
 		ttl := cfg.DeadHostTTL(attempts + 1)
@@ -203,10 +173,6 @@ func retryAfterFor(reason Reason, attempts int, cfg *Config) (d time.Duration) {
 			return cfg.DeadProbeAfter
 		}
 		return ttl
-
-	case ReasonRateLimited, ReasonServerError, ReasonTimeout:
-		return cfg.URLBackoff(attempts)
-
 	default:
 		return cfg.URLBackoff(attempts)
 	}
@@ -359,9 +325,6 @@ func hostOfURL(raw string) string {
 	return hostKey(u)
 }
 
-// hostKey is the identity used for every per-host decision and every host key.
-// It lowercases the host and drops a default port for the scheme, so https://x:443
-// and https://x share one budget instead of being treated as two hosts.
 func hostKey(u *url.URL) string {
 	if u == nil {
 		return ""

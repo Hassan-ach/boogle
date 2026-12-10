@@ -62,10 +62,7 @@ func (h *SimpleTextHandler) Handle(_ context.Context, r slog.Record) error {
 }
 
 func (h *SimpleTextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	newAttrs := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(newAttrs, h.attrs)
-	copy(newAttrs[len(h.attrs):], attrs)
-	return &SimpleTextHandler{attrs: newAttrs}
+	return &SimpleTextHandler{attrs: append(append([]slog.Attr{}, h.attrs...), attrs...)}
 }
 
 func (h *SimpleTextHandler) WithGroup(_ string) slog.Handler { return h }
@@ -79,13 +76,7 @@ func NewMultiLogger(fileName string) *Logger {
 
 	file, err := os.OpenFile(fileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		// stdout already carries every record, and a path that is missing or
-		// read-only must not crash the crawler. The shipped image runs as uid
-		// 10001 with a root-owned /app, so a relative LOGS_PATH is exactly this
-		// case (same failure class as the ranking file logger).
-		fmt.Fprintf(os.Stderr,
-			"spider: cannot open log file %q (%v); logging to stdout only\n",
-			fileName, err)
+		fmt.Fprintf(os.Stderr, "spider: cannot open log file %q (%v); logging to stdout only\n", fileName, err)
 		return &Logger{Logger: slog.New(txtHandler)}
 	}
 	jsonHandler := slog.NewJSONHandler(file, nil)

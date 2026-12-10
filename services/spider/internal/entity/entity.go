@@ -5,10 +5,7 @@ import (
 )
 
 type MetaData struct {
-	// OgURL is the publisher's claimed canonical URL (`<meta property="og:url">`).
-	// It is display metadata only. Page identity is Page.URL, which is always the
-	// URL the spider fetched, because a page must not be able to choose which
-	// row of the index it overwrites.
+	// OgURL is display metadata only; Page.URL is storage identity.
 	OgURL       string    `json:"ogUrl,omitempty"`
 	Title       string    `json:"title,omitempty"`
 	Description string    `json:"description,omitempty"`
@@ -22,8 +19,6 @@ type MetaData struct {
 }
 
 type Page struct {
-	// URL is storage identity: the URL that was fetched, not anything the page
-	// asserts about itself.
 	URL string `json:"url"`
 	MetaData
 	StatusCode int

@@ -22,35 +22,29 @@ pub fn init_logger(log_file: &str) -> io::Result<Logger> {
 
     let json_drain = slog_json::Json::new(file)
         .add_default_keys()
-        .add_key_value(slog::o!(
-            "service" => "indexer",
-        ))
+        .add_key_value(slog::o!("service" => "indexer"))
         .build()
         .fuse();
 
     let drain = slog::Duplicate::new(term_drain, json_drain).fuse();
-
     let async_drain = slog_async::Async::new(drain).chan_size(1024).build();
-
     Ok(Logger::root(Arc::new(async_drain).fuse(), o!()))
 }
 
-/// Runs `f` until it succeeds or `max_attempts` calls have been made.
-///
-/// `max_attempts` counts total attempts, not retries after the first one:
-/// `retry_async(3, ..)` calls `f` at most three times. The delay between
-/// attempts is a flat 500ms, which suits a restarted connection but not a
-/// genuinely overloaded database.
+#[track_caller]
+fn assert_attempt_budget(max_attempts: usize) {
+    assert!(
+        max_attempts > 0,
+        "max_attempts must be at least 1; a retry budget of 0 is a configuration error"
+    );
+}
+
 pub async fn retry_async<F, Fut, T, E>(max_attempts: usize, mut f: F) -> Result<T, E>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    assert!(
-        max_attempts > 0,
-        "max_attempts must be at least 1; a retry budget of 0 is a configuration error"
-    );
-
+    assert_attempt_budget(max_attempts);
     let mut attempts = 0;
     loop {
         match f().await {
@@ -66,18 +60,11 @@ where
     }
 }
 
-/// Blocking twin of [`retry_async`], with the same total-attempt counting.
-///
-/// It sleeps the calling thread, so use it only from startup and test paths.
 pub fn retry_sync<F, T, E>(max_attempts: usize, mut f: F) -> Result<T, E>
 where
     F: FnMut() -> Result<T, E>,
 {
-    assert!(
-        max_attempts > 0,
-        "max_attempts must be at least 1; a retry budget of 0 is a configuration error"
-    );
-
+    assert_attempt_budget(max_attempts);
     let mut attempts = 0;
     loop {
         match f() {

@@ -13,8 +13,6 @@ import (
 type VerdictKind int
 
 const (
-	// Allow is the zero value, so a Verdict whose Kind was never set permits
-	// the URL. Fail-open on purpose: a missing verdict must not stall a crawl.
 	Allow VerdictKind = iota
 	Defer
 	Skip
@@ -32,9 +30,6 @@ func (k VerdictKind) String() string {
 	return "unknown"
 }
 
-// Verdict is the policy manager's answer for one URL: Allow releases it now,
-// Defer parks it until Until, Skip retires it for good. The Reason rides along
-// so the state layer can count refusals without re-deriving them.
 type Verdict struct {
 	Kind   VerdictKind
 	Reason Reason
@@ -44,8 +39,6 @@ type Verdict struct {
 type ActionKind int
 
 const (
-	// ActSuccess is the zero value, so an unpopulated Action reports success
-	// and clears the backoff rather than penalising a URL.
 	ActSuccess ActionKind = iota
 	ActBackoff
 	ActPermanent
@@ -63,16 +56,12 @@ func (k ActionKind) String() string {
 	return "unknown"
 }
 
-// Action records a completed fetch: ActSuccess clears the backoff, ActBackoff
-// schedules a retry, ActPermanent gives up on the URL.
 type Action struct {
 	Kind       ActionKind
 	Reason     Reason
 	RetryAfter time.Duration
 }
 
-// Outcome is what a fetch actually produced. Classification reads only these
-// fields, so the Fetcher can be swapped without touching the policy tables.
 type Outcome struct {
 	StatusCode  int
 	Err         error
@@ -82,9 +71,6 @@ type Outcome struct {
 	FinalURL    string
 }
 
-// Reason labels a refusal so a host's stats read as "why are these urls not
-// being crawled". The type lives in state because State.CountReason and
-// State.Stats are what store it; the vocabulary of values below is policy's.
 type Reason = state.Reason
 
 const (
@@ -153,32 +139,19 @@ func DefaultBackoffConfig() BackoffConfig {
 
 type Config struct {
 	BackoffConfig
-
-	RedisPrefix string
-
-	UserAgent string
-
-	Rules RuleSet
-
-	MaxPagesPerHost int
-
-	URLMaxAttempts int
-
-	HostColdPeriod time.Duration
-
-	MinCrawlDelay time.Duration
-
-	RobotsTTL time.Duration
-
-	URLStateTTL time.Duration
-
-	FrontierPopBatch int
-
+	RedisPrefix         string
+	UserAgent           string
+	Rules               RuleSet
+	MaxPagesPerHost     int
+	URLMaxAttempts      int
+	HostColdPeriod      time.Duration
+	MinCrawlDelay       time.Duration
+	RobotsTTL           time.Duration
+	URLStateTTL         time.Duration
+	FrontierPopBatch    int
 	DelayedPromoteBatch int
-
-	MaxRedirects int
-
-	MaxBodyBytes int
+	MaxRedirects        int
+	MaxBodyBytes        int
 }
 
 func DefaultConfig() Config {
@@ -243,10 +216,6 @@ func scale(base time.Duration, n, maxExp int) time.Duration {
 	return d
 }
 
-// PolicyManager holds every crawl decision the spider makes: whether a URL may
-// be fetched, how a host is feeling, and what a finished fetch did to the state.
-// It owns policy but not persistence -- the State it is handed does that, so the
-// same logic runs against Redis in production and state.MemoryState in tests.
 type PolicyManager struct {
 	cfg             Config
 	st              state.State
@@ -258,9 +227,6 @@ type PolicyManager struct {
 	resolveSiteMaps SiteMapResolver
 }
 
-// New builds a PolicyManager over the given state. The returned manager is a
-// value that the With* methods copy, so a caller can derive a manager with a
-// different clock or fetcher without disturbing the original.
 func New(cfg Config, st state.State, logger *slog.Logger) *PolicyManager {
 	if logger == nil {
 		logger = slog.Default()
@@ -278,9 +244,6 @@ func New(cfg Config, st state.State, logger *slog.Logger) *PolicyManager {
 	}
 }
 
-// A bare token such as "BoogleBot" is not a usable UA: robots.txt parsers
-// expect "product/version (contact)". Append a contact unless the configured
-// value already carries one.
 func defaultUserAgent(cfg Config) string {
 	ua := strings.TrimSpace(cfg.UserAgent)
 	if ua == "" {
@@ -332,9 +295,7 @@ func (m *PolicyManager) unavailable(ctx context.Context, host, url string, err e
 		m.now().Add(m.cfg.URLBackoff(1)))
 }
 
-// hostGate applies the host-level gates in severity order: dead, cold, then
-// cooling down. Markers are checked before any further work because they are the
-// cheapest possible refusal -- one read, no policy evaluation.
+// hostGate applies the host-level gates in severity order: dead, cold, then cooling down.
 func (m *PolicyManager) hostGate(ctx context.Context, host string) (state.HostState, *Verdict, error) {
 	markers, err := m.st.Markers(ctx, host)
 	if err != nil {
@@ -342,28 +303,10 @@ func (m *PolicyManager) hostGate(ctx context.Context, host string) (state.HostSt
 		return state.HostState{}, v, verr
 	}
 
-	if ttl, ok := markers[state.MarkerDead]; ok {
-		return state.HostState{}, &Verdict{
-			Kind:   Skip,
-			Reason: ReasonHostDead,
-			Until:  m.now().Add(ttl),
-		}, nil
-	}
-
-	if ttl, ok := markers[state.MarkerCold]; ok {
-		return state.HostState{}, &Verdict{
-			Kind:   Skip,
-			Reason: ReasonHostCold,
-			Until:  m.now().Add(ttl),
-		}, nil
-	}
-
-	if ttl, ok := markers[state.MarkerCooldown]; ok {
-		return state.HostState{}, &Verdict{
-			Kind:   Defer,
-			Reason: ReasonHostCoolingDown,
-			Until:  m.now().Add(ttl),
-		}, nil
+	for _, gate := range hostGates {
+		if ttl, ok := markers[gate.marker]; ok {
+			return state.HostState{}, &Verdict{Kind: gate.kind, Reason: gate.reason, Until: m.now().Add(ttl)}, nil
+		}
 	}
 
 	st, err := m.st.HostState(ctx, host)
@@ -372,4 +315,14 @@ func (m *PolicyManager) hostGate(ctx context.Context, host string) (state.HostSt
 		return state.HostState{}, v, verr
 	}
 	return st, nil, nil
+}
+
+var hostGates = [...]struct {
+	marker state.MarkerKind
+	kind   VerdictKind
+	reason Reason
+}{
+	{state.MarkerDead, Skip, ReasonHostDead},
+	{state.MarkerCold, Skip, ReasonHostCold},
+	{state.MarkerCooldown, Defer, ReasonHostCoolingDown},
 }

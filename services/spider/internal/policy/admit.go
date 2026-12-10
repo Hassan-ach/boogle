@@ -13,18 +13,12 @@ import (
 	"github.com/Hassan-ach/boogle/services/spider/internal/utils"
 )
 
-// Admit is the single decision point for a discovered URL. It answers whether the
-// URL may be fetched now and, when not, why. The gates run cheapest-first --
-// shape, then duplicate, then host -- so the common refusals cost no Redis round
-// trip beyond the visited check.
-//
-// Every refusal is counted against its host, which is what the stats hash is for.
 func (m *PolicyManager) Admit(ctx context.Context, rawURL string) (*Verdict, error) {
-	if scheme, ok := schemeOf(rawURL); !ok {
+	scheme, ok := schemeOf(rawURL)
+	if !ok || scheme == "" {
 		return m.refuse(ctx, "", rawURL, Skip, ReasonMalformedURL, time.Time{})
-	} else if scheme == "" {
-		return m.refuse(ctx, "", rawURL, Skip, ReasonMalformedURL, time.Time{})
-	} else if scheme != "http" && scheme != "https" {
+	}
+	if scheme != "http" && scheme != "https" {
 		return m.refuse(ctx, "", rawURL, Skip, ReasonNonHTTPScheme, time.Time{})
 	}
 
@@ -110,18 +104,7 @@ func (m *PolicyManager) admitsLocally(st state.HostState, parsed *url.URL) (Reas
 	return ReasonOK, true
 }
 
-// robotsRules returns the host's compiled robots rules, compiling them here when
-// the HostState did not arrive carrying a compiled value.
-//
-// A nil cache is the normal case for anything read back out of RedisState, which
-// rebuilds the struct from hash fields on every read, and for a HostState built
-// by hand. EnsureHost attaches a compiled value on the reading it just took, so
-// the hot path -- admitting every link off one page against one host -- never
-// recompiles. Everything else compiles once per read.
 func (m *PolicyManager) robotsRules(st state.HostState) RobotsRules {
-	// A checked assertion rather than a bare one: state.PathRules is a wider
-	// interface than RobotsRules, so falling back costs one compile and keeps a
-	// future second implementation from panicking in the admit path.
 	if rules, ok := st.Rules().(RobotsRules); ok {
 		return rules
 	}
@@ -134,21 +117,16 @@ func (m *PolicyManager) filterLocally(st state.HostState, urls []string) (admitt
 
 	for _, raw := range urls {
 		norm, ok := utils.CanonicalizeUrl(raw, "")
-		if !ok {
-			refused = append(refused, ReasonMalformedURL)
-			continue
-		}
 		parsed, err := url.Parse(norm)
-		if err != nil || parsed.Hostname() == "" {
+		if !ok || err != nil || parsed.Hostname() == "" {
 			refused = append(refused, ReasonMalformedURL)
 			continue
 		}
-		reason, ok := m.admitsLocally(st, parsed)
-		if !ok {
+		if reason, ok := m.admitsLocally(st, parsed); ok {
+			admitted = append(admitted, norm)
+		} else {
 			refused = append(refused, reason)
-			continue
 		}
-		admitted = append(admitted, norm)
 	}
 	return admitted, refused
 }
@@ -203,10 +181,9 @@ func (m *PolicyManager) AdmitLinks(ctx context.Context, links []string) (admitte
 			refused[link] = ReasonPolicyUnavailable
 			continue
 		}
-		switch verdict.Kind {
-		case Allow:
+		if verdict.Kind == Allow {
 			admitted = append(admitted, canonicalOf(link))
-		default:
+		} else {
 			refused[link] = verdict.Reason
 		}
 	}

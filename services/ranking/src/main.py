@@ -47,8 +47,6 @@ class RankingService:
         if logging.getLogger().handlers:
             return
 
-        # stdout is the container log stream and the only sink guaranteed writable;
-        # LOG_PATH opts into a file sink, and failure to open it is non-fatal.
         handlers: list[logging.Handler] = [logging.StreamHandler()]
         log_path = os.getenv("LOG_PATH")
         if log_path:
@@ -71,13 +69,7 @@ class RankingService:
     def validate_environment() -> None:
         database_url = os.getenv("DATABASE_URL")
         if not database_url:
-            required_vars = [
-                "PG_HOST",
-                "PG_PORT",
-                "PG_DBNAME",
-                "PG_USER",
-                "PG_PASSWORD",
-            ]
+            required_vars = ["PG_HOST", "PG_PORT", "PG_DBNAME", "PG_USER", "PG_PASSWORD"]
             missing_vars = [var for var in required_vars if not os.getenv(var)]
             if missing_vars:
                 raise ValueError(
@@ -85,9 +77,6 @@ class RankingService:
                     f"{', '.join(missing_vars)}"
                 )
 
-        # Mirror broker_url_from_env: a URL is preferred, but the individual
-        # credentials are an accepted alternative and must not be rejected here
-        # after messaging has already accepted them.
         broker_url = os.getenv("BROKER_URL") or os.getenv("RABBITMQ_URL")
         if not broker_url:
             user = os.getenv("RABBITMQ_USER") or os.getenv("RABBITMQ_DEFAULT_USER")
@@ -103,11 +92,6 @@ class RankingService:
         logger.info("Environment variables validated successfully")
 
     async def _initialize_db_with_retry(self, attempts: int = 5) -> None:
-        """Open the pool, retrying a database that is still starting.
-
-        Bounded attempts bridge a slow startup while `wait=True` keeps a bad DSN
-        fatal at boot instead of on the first query.
-        """
         delay = 1.0
         for attempt in range(1, attempts + 1):
             try:
@@ -141,9 +125,6 @@ class RankingService:
 
         self.messaging.register_pipeline_handler(self.calculator.run_pipeline)
 
-        # The startup run goes through the same lock as a threshold-triggered
-        # run, so the first confirmations cannot start a second pipeline
-        # concurrently.
         if run_on_startup_enabled():
             logger.info("Scheduling an initial ranking run")
             self.messaging.trigger_pipeline(force=True)
@@ -166,7 +147,6 @@ def main():
     except KeyboardInterrupt:
         logger.info("Service stopped by user")
     except Exception as e:
-        # A failed startup must exit nonzero so the supervisor restarts it.
         logger.error(f"Service failed with error: {e}", exc_info=True)
         sys.exit(1)
 

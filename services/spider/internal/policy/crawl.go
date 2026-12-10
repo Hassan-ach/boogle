@@ -11,10 +11,8 @@ import (
 )
 
 type Next struct {
-	URL string
-
-	Idle bool
-
+	URL      string
+	Idle     bool
 	Promoted int
 }
 
@@ -81,20 +79,13 @@ func (m *PolicyManager) Discover(ctx context.Context, links []string) {
 }
 
 func (m *PolicyManager) Park(ctx context.Context, url string, due time.Time) error {
-	if err := m.st.EnqueueDelayed(ctx, url, due); err != nil {
-		return err
-	}
-	return nil
+	return m.st.EnqueueDelayed(ctx, url, due)
 }
 
 func (m *PolicyManager) Retire(ctx context.Context, url string) error {
 	return m.st.MarkVisited(ctx, url)
 }
 
-// Requeue returns a URL to the frontier after an internal failure that the
-// classification path never saw. It spends the same attempt budget and uses the
-// same backoff as a failed fetch, so a URL that keeps breaking the crawler is
-// eventually retired instead of being refetched every requeue delay forever.
 func (m *PolicyManager) Requeue(ctx context.Context, url string) error {
 	attempts, err := m.st.BumpAttempts(ctx, url)
 	if err != nil {
@@ -137,9 +128,7 @@ func NewHTTPFetcher(client *http.Client, cfg Config) Fetcher {
 			BytesRead:   res.BytesRead,
 			Redirects:   res.Redirects,
 			FinalURL:    res.FinalURL,
-		}
-		if err != nil {
-			out.Err = err
+			Err:         err,
 		}
 		return res.Body, out
 	}
