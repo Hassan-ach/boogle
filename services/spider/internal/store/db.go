@@ -20,28 +20,17 @@ type SQLClient struct {
 }
 
 func NewDbClient(conf config.PSQLConfig) *SQLClient {
-	// Reveal, not the bare Secret: %s on a Secret prints the redaction marker,
-	// so the connection would silently be attempted with the literal password
-	// "[redacted]". Do not log psqlconn.
+	// Reveal, not the bare Secret: %s on a Secret prints the redaction marker.
 	psqlconn := fmt.Sprintf(
 		"host=%s port=%d user=%s password=%s dbname=%s sslmode=disable",
-		conf.Host,
-		conf.Port,
-		conf.User,
-		conf.Password.Reveal(),
-		conf.DBname,
+		conf.Host, conf.Port, conf.User, conf.Password.Reveal(), conf.DBname,
 	)
 
 	db, err := sql.Open("postgres", psqlconn)
 	if err != nil {
-		log.Fatalf(
-			"Failed to connect to postgres ERROR: %v",
-			err,
-		)
+		log.Fatalf("Failed to connect to postgres ERROR: %v", err)
 	}
-
-	err = db.Ping()
-	if err != nil {
+	if err = db.Ping(); err != nil {
 		log.Fatalf("Failed to ping postgres ERROR: %v", err)
 	}
 
@@ -49,9 +38,7 @@ func NewDbClient(conf config.PSQLConfig) *SQLClient {
 	db.SetMaxOpenConns(conf.MaxOpenConns)
 	db.SetMaxIdleConns(conf.MaxIdleConns)
 
-	return &SQLClient{
-		conn: db,
-	}
+	return &SQLClient{conn: db}
 }
 
 func (c *SQLClient) Close() {
@@ -63,23 +50,13 @@ func (c *SQLClient) WithTx(ctx context.Context, fn func(tx *sql.Tx) error) error
 	if err != nil {
 		return err
 	}
-
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
-
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-
-	return nil
+	return tx.Commit()
 }
 
-// InsertPage upserts the URL row and the page row and returns both ids.
-//
-// The URL id is returned so the caller can build graph edges from the page to
-// its links without re-deriving it from an unordered list.
 func (c *SQLClient) InsertPage(ctx context.Context, tx *sql.Tx, page *entity.Page) (uuid.UUID, string, error) {
 	var url_id string
 	err := tx.QueryRowContext(ctx,
@@ -152,8 +129,6 @@ func (c *SQLClient) InsertGraphEdges(
 	return nil
 }
 
-// InsertURLs upserts URLs and returns their ids keyed by URL, so callers never
-// depend on row order.
 func (c *SQLClient) InsertURLs(ctx context.Context, tx *sql.Tx, urls []string) (map[string]string, error) {
 	if len(urls) == 0 {
 		return map[string]string{}, nil

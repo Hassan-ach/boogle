@@ -19,10 +19,6 @@ pub trait DB: Send + Sync {
     ) -> Result<(), AppError>;
     async fn undo_indexing(&self, page_id: Uuid) -> Result<(), AppError>;
     async fn close(&self);
-    /// Records that this page's word index is complete.
-    ///
-    /// A completed page sets `indexed_at`; a worker that claimed the page and
-    /// died leaves it NULL, which is what the sweep reclaims.
     async fn mark_indexed(&self, page_id: Uuid) -> Result<(), AppError>;
     async fn get_stale_unindexed(
         &self,
@@ -41,7 +37,7 @@ pub struct Psql {
 
 impl Psql {
     pub async fn new(conf: PsqlConfig, log: Logger) -> Result<Self, AppError> {
-        let pool = db_connectioon(&conf).await?;
+        let pool = db_connection(&conf).await?;
         info!(log, "PostgreSQL connection pool created successfully";
              "max_connections" => conf.max_connections,
              "min_connections" => conf.min_connections,
@@ -56,9 +52,7 @@ impl Psql {
 #[async_trait::async_trait]
 impl DB for Psql {
     async fn mark_indexed(&self, page_id: Uuid) -> Result<(), AppError> {
-        // Guard on `indexed_at IS NULL` so a late mark from a straggling worker
-        // cannot re-stamp completion over a newer claim, and reset the attempt
-        // counter so the budget is per indexing episode, not per page lifetime.
+        // Guard on `indexed_at IS NULL` so a straggler cannot re-stamp a newer claim.
         let result = sqlx::query!(
             "UPDATE pages
              SET indexed_at = NOW(),
@@ -70,17 +64,13 @@ impl DB for Psql {
         .execute(&self.pool)
         .await?;
         if result.rows_affected() == 0 {
-            warn!(self.log, "no claimed page found to mark indexed";
-                  "page_id" => page_id.to_string()
-            );
+            warn!(self.log, "no claimed page found to mark indexed"; "page_id" => page_id.to_string());
             return Err(AppError::Database(DatabaseError::NotFoundError(format!(
                 "page {} is not claimed and cannot be marked indexed",
                 page_id
             ))));
         }
-        info!(self.log, "marked page as indexed";
-              "page_id" => page_id.to_string()
-        );
+        info!(self.log, "marked page as indexed"; "page_id" => page_id.to_string());
         Ok(())
     }
 
@@ -90,8 +80,6 @@ impl DB for Psql {
         limit: i64,
         max_attempts: i32,
     ) -> Result<Vec<Uuid>, AppError> {
-        // Reclaim only claims that never completed: a finished page has
-        // `indexed_at` set and is untouched no matter how old its claim is.
         sqlx::query!(
             r#"WITH released AS (
                     UPDATE pages
@@ -131,16 +119,6 @@ impl DB for Psql {
 
         Ok(ids)
     }
-    /// Claims a page for indexing.
-    ///
-    /// `FOR UPDATE SKIP LOCKED` is what makes several indexer replicas safe: each
-    /// takes a different unindexed row instead of blocking on the same one. The
-    /// claim and the `indexed = TRUE` update share one statement so no row can be
-    /// handed out without being marked.
-    ///
-    /// `index_attempts` is incremented here, not on failure: every delivery
-    /// counts, including one that aborts before the failure path can run
-    /// (`panic = "abort"`).
     async fn get_page_by_id(&self, page_id: Uuid, max_attempts: i32) -> Result<Page, AppError> {
         let mut tx = self.pool.begin().await?;
         let query = sqlx::query_as::<_, Page>(
@@ -176,34 +154,26 @@ impl DB for Psql {
         Ok(page)
     }
 
-    /// Writes one page's word counts atomically; a failure leaves the previous
-    /// index intact. Retrying is the caller's job: a failed statement aborts the
-    /// transaction and `index_page` retries the whole write.
     async fn batch_words(
         &self,
         words: &HashMap<String, u32>,
         page_id: Uuid,
     ) -> Result<(), AppError> {
         if words.is_empty() {
-            warn!(self.log, "no word to index for page";
-                  "page_id" => page_id.to_string()
-            );
-            replace_page_words(&self.pool, page_id).await?;
-            return Ok(());
+            warn!(self.log, "no word to index for page"; "page_id" => page_id.to_string());
+            return replace_page_words(&self.pool, page_id).await;
         }
 
         let overlong: Vec<&str> = words
             .keys()
+            .map(String::as_str)
             .filter(|w| w.chars().count() > MAX_WORD_LEN)
-            .map(|w| w.as_str())
             .collect();
         if !overlong.is_empty() {
             warn!(self.log, "dropping tokens too long for the words table";
-                  "page_id" => page_id.to_string(),
-                  "count" => overlong.len(),
+                  "page_id" => page_id.to_string(), "count" => overlong.len(),
                   "longest" => overlong.iter().map(|w| w.chars().count()).max().unwrap_or(0),
-                  "example" => overlong.first().copied().unwrap_or("")
-            );
+                  "example" => overlong.first().copied().unwrap_or(""));
         }
         let storable: HashMap<&String, u32> = words
             .iter()
@@ -212,19 +182,14 @@ impl DB for Psql {
             .collect();
         if storable.is_empty() {
             warn!(self.log, "every token on this page is too long to store";
-                  "page_id" => page_id.to_string()
-            );
-            replace_page_words(&self.pool, page_id).await?;
-            return Ok(());
+                  "page_id" => page_id.to_string());
+            return replace_page_words(&self.pool, page_id).await;
         }
 
         let mut keys: Vec<String> = storable.keys().map(|w| (*w).clone()).collect();
         keys.sort_unstable();
 
         let mut tx = self.pool.begin().await?;
-
-        // A re-index replaces the page's term set; without this delete, stale
-        // words would still be scored by TF-IDF.
         sqlx::query!("DELETE FROM page_word WHERE page_id = $1", page_id)
             .execute(&mut *tx)
             .await?;
@@ -233,9 +198,7 @@ impl DB for Psql {
             .await
             .map_err(|err| {
                 error!(self.log, "failed to upsert words for page";
-                      "page_id" => page_id.to_string(),
-                    "error" => %err
-                );
+                      "page_id" => page_id.to_string(), "error" => %err);
                 AppError::Database(DatabaseError::BatchWordsError(format!(
                     "failed to upsert words for page {}: {}",
                     page_id, err
@@ -256,9 +219,7 @@ impl DB for Psql {
                 page_id
             );
             error!(self.log, "incomplete word upsert";
-                  "page_id" => page_id.to_string(),
-                  "error" => %err
-            );
+                  "page_id" => page_id.to_string(), "error" => %err);
             return Err(AppError::Database(DatabaseError::BatchWordsError(err)));
         }
 
@@ -270,15 +231,11 @@ impl DB for Psql {
             &self.log,
         )
         .await?;
-
         tx.commit().await?;
         Ok(())
     }
 
     async fn undo_indexing(&self, page_id: Uuid) -> Result<(), AppError> {
-        // Guarded so a straggling worker cannot delete the index of a page that
-        // has since been completed by someone else. The words and the claim are
-        // released together: if this rolls back, the page stays consistent.
         let mut tx = self.pool.begin().await?;
 
         let result = sqlx::query!(
@@ -300,15 +257,9 @@ impl DB for Psql {
 
         if result.rows_affected() > 0 {
             info!(self.log, "released a failed indexing attempt and its words";
-                  "page_id" => page_id.to_string(),
-                  "words" => result.rows_affected()
-            );
+                  "page_id" => page_id.to_string(), "words" => result.rows_affected());
         } else {
-            // Either the page does not exist or a newer attempt already recorded
-            // completion; both make the undo a no-op.
-            warn!(self.log, "nothing to undo for page";
-                  "page_id" => page_id.to_string()
-            );
+            warn!(self.log, "nothing to undo for page"; "page_id" => page_id.to_string());
         }
 
         tx.commit().await?;
@@ -321,51 +272,43 @@ impl DB for Psql {
     }
 }
 
-async fn db_connectioon(conf: &PsqlConfig) -> Result<Pool<Postgres>, AppError> {
-    let lock_timeout = format!("{}", conf.lock_timeout_ms);
-    let statement_timeout = format!("{}", conf.statement_timeout_ms);
-    let opts: PgConnectOptions = conf.url.parse()?;
-    let opts = opts.options([
+async fn db_connection(conf: &PsqlConfig) -> Result<Pool<Postgres>, AppError> {
+    let lock_timeout = conf.lock_timeout_ms.to_string();
+    let statement_timeout = conf.statement_timeout_ms.to_string();
+    let opts = conf.url.parse::<PgConnectOptions>()?.options([
         ("application_name", "boogle-indexer"),
         ("lock_timeout", lock_timeout.as_str()),
         ("statement_timeout", statement_timeout.as_str()),
         ("idle_in_transaction_session_timeout", "30000"),
     ]);
 
-    let pool = match sqlx::postgres::PgPoolOptions::new()
+    let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(conf.max_connections)
         .min_connections(conf.min_connections)
         .acquire_timeout(conf.acquire_timeout_seconds)
         .connect_with(opts)
         .await
-    {
-        Ok(pool) => pool,
-        Err(err) => {
-            return Err(AppError::Database(DatabaseError::ConnectionError(format!(
+        .map_err(|err| {
+            AppError::Database(DatabaseError::ConnectionError(format!(
                 "failed to connect to database: {}",
                 err
-            ))));
-        }
-    };
+            )))
+        })?;
 
-    let _ = match sqlx::query("SELECT 1 + 1 as sum").fetch_one(&pool).await {
-        Ok(_) => {}
-        Err(err) => {
-            return Err(AppError::Database(DatabaseError::QueryError(format!(
+    sqlx::query("SELECT 1 + 1 as sum")
+        .fetch_one(&pool)
+        .await
+        .map_err(|err| {
+            AppError::Database(DatabaseError::QueryError(format!(
                 "failed to test database connection: {}",
                 err
-            ))));
-        }
-    };
+            )))
+        })?;
 
     println!("Data base connected successfully");
     Ok(pool)
 }
 
-/// Replaces a page's term rows with an empty set.
-///
-/// Used when a re-crawl yields nothing storable: leaving the old rows behind
-/// would keep scoring words the page no longer contains.
 async fn replace_page_words(pool: &Pool<Postgres>, page_id: Uuid) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     sqlx::query!("DELETE FROM page_word WHERE page_id = $1", page_id)
@@ -375,49 +318,8 @@ async fn replace_page_words(pool: &Pool<Postgres>, page_id: Uuid) -> Result<(), 
     Ok(())
 }
 
-async fn upsert_words(
-    conn: &mut PgConnection,
-    words: Vec<String>,
-) -> Result<HashMap<String, Uuid>> {
-    if words.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    sqlx::query!(
-        r#"INSERT INTO words (word)
-           SELECT * FROM UNNEST($1::text[])
-           ON CONFLICT (word) DO NOTHING"#,
-        &words[..]
-    )
-    .execute(&mut *conn)
-    .await?;
-
-    let rows = sqlx::query!(
-        r#"SELECT id, word FROM words WHERE word = ANY($1)"#,
-        &words[..]
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-
-    let mut ids = HashMap::with_capacity(rows.len());
-    for row in rows {
-        ids.insert(row.word, row.id);
-    }
-
-    Ok(ids)
-}
-
-/// Longest word indexed, in characters. Longer tokens are dropped rather than
-/// truncated, since a truncated word would be wrong and an untruncated one would
-/// overflow the column. 25 covers English prose with room to spare.
 const MAX_WORD_LEN: usize = 25;
 
-/// Upserts word rows in chunks and returns each word's id.
-///
-/// Chunked for statement size and memory, not for the bind-parameter ceiling:
-/// each chunk binds a single `text[]`, so parameter count is constant. A page
-/// with tens of thousands of distinct tokens would otherwise build one very large
-/// statement and hold every id in memory at once.
 async fn batch_upsert_words(
     conn: &mut PgConnection,
     words: Vec<String>,
@@ -427,22 +329,30 @@ async fn batch_upsert_words(
     if words.is_empty() {
         return Ok(HashMap::new());
     }
-
     let mut all_ids = HashMap::with_capacity(words.len());
 
     for chunk in words.chunks(batch_size) {
-        match upsert_words(&mut *conn, chunk.to_vec()).await {
-            Ok(chunk_ids) => {
-                all_ids.extend(chunk_ids);
-            }
-            Err(err) => {
+        sqlx::query!(
+            r#"INSERT INTO words (word)
+           SELECT * FROM UNNEST($1::text[])
+           ON CONFLICT (word) DO NOTHING"#,
+            chunk
+        )
+        .execute(&mut *conn)
+        .await?;
+
+        let rows = sqlx::query!(r#"SELECT id, word FROM words WHERE word = ANY($1)"#, chunk)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|err| {
                 error!(log, "failed to upsert batch of words";
                       "batch_size" => chunk.len(),
                       "error" => %err
                 );
-                return Err(err);
-            }
-        }
+                err
+            })?;
+
+        all_ids.extend(rows.into_iter().map(|row| (row.word, row.id)));
     }
 
     Ok(all_ids)
@@ -458,12 +368,36 @@ async fn link_words_to_page(
     if word_id_count.is_empty() {
         return Ok(());
     }
-
-    let mut entries: Vec<_> = word_id_count.iter().collect();
-    entries.sort_unstable_by_key(|(id, _)| **id);
+    let mut entries: Vec<_> = word_id_count.into_iter().collect();
+    entries.sort_unstable_by_key(|(id, _)| *id);
 
     for chunk in entries.chunks(batch_size) {
-        batch_link_words_to_page(&mut *conn, page_id, chunk, log).await?;
+        let (word_ids, counts): (Vec<Uuid>, Vec<i32>) =
+            chunk.iter().map(|(id, count)| (*id, *count as i32)).unzip();
+
+        sqlx::query!(
+            r#"
+            INSERT INTO page_word (page_id, word_id, tf)
+            SELECT $1, * FROM UNNEST($2::uuid[], $3::int4[])
+            ON CONFLICT (page_id, word_id) DO UPDATE SET tf = EXCLUDED.tf
+            "#,
+            page_id,
+            &word_ids,
+            &counts
+        )
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| {
+            error!(log, "failed to link batch of words to page";
+                  "batch_size" => chunk.len(),
+                  "error" => %err
+            );
+            AppError::Database(DatabaseError::BatchWordsError(format!(
+                "failed to link batch of words to page {}: {}",
+                page_id, err
+            )))
+        })?;
+
         info!(log, "linked batch of words to page";
               "batch_size" => chunk.len(),
               "page_id" => page_id.to_string()
@@ -471,46 +405,6 @@ async fn link_words_to_page(
     }
 
     Ok(())
-}
-
-async fn batch_link_words_to_page(
-    conn: &mut PgConnection,
-    page_id: Uuid,
-    chunk: &[(&Uuid, &u32)],
-    log: &Logger,
-) -> Result<(), AppError> {
-    let mut word_ids = Vec::with_capacity(chunk.len());
-    let mut counts = Vec::with_capacity(chunk.len());
-
-    for (id, count) in chunk {
-        word_ids.push(**id);
-        counts.push((**count) as i32);
-    }
-
-    let result = sqlx::query!(
-        r#"
-            INSERT INTO page_word (page_id, word_id, tf)
-            SELECT $1, * FROM UNNEST($2::uuid[], $3::int4[])
-            ON CONFLICT (page_id, word_id) DO UPDATE SET tf = EXCLUDED.tf
-            "#,
-        page_id,
-        &word_ids,
-        &counts
-    )
-    .execute(&mut *conn)
-    .await;
-
-    if let Err(err) = result {
-        error!(log, "failed to link batch of words to page";
-              "batch_size" => chunk.len(),
-              "error" => %err
-        );
-        return Err(AppError::Database(DatabaseError::BatchWordsError(format!(
-            "failed to link batch of words to page {}: {}",
-            page_id, err
-        ))));
-    }
-    return Ok(());
 }
 
 #[cfg(test)]

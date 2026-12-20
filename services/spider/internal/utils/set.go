@@ -15,9 +15,7 @@ type Set[T ordered] struct {
 }
 
 func NewSet[T ordered]() *Set[T] {
-	return &Set[T]{
-		elements: map[T]bool{},
-	}
+	return &Set[T]{elements: map[T]bool{}}
 }
 
 func NewSetFromSlice[T ordered](slice []T) *Set[T] {

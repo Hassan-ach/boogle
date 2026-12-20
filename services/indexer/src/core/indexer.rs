@@ -21,8 +21,6 @@ use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// Total attempts, including the first, for every retry in this crate. See
-/// `retry_async`.
 pub const MAX_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, FromRow)]
@@ -49,16 +47,11 @@ pub trait Indexe {
     async fn sweep_loop(self: Arc<Self>, tk: CancellationToken);
 }
 
-/// Requeue only errors that may succeed later: database and messaging ones.
-/// Parse/serde errors and `NotFoundError` are permanent and must be dropped
-/// rather than looping on a message that will always fail.
 pub fn should_requeue(err: &AppError) -> bool {
     match err {
         AppError::Database(db_err) => !matches!(db_err, DatabaseError::NotFoundError(_)),
-        AppError::Messaging(_) => true,
-        AppError::SerdeError(_) => false,
-        AppError::Other(_) => true,
-        AppError::ParseError(_) => false,
+        AppError::Messaging(_) | AppError::Other(_) => true,
+        AppError::SerdeError(_) | AppError::ParseError(_) => false,
     }
 }
 
@@ -88,23 +81,13 @@ where
         Ok(())
     }
 
-    /// Releases a claim without hiding the failure that triggered it.
-    ///
-    /// A failed undo must not replace the original error: `should_requeue`
-    /// classifies by error kind, and turning a parse failure into a database
-    /// error would change whether the message is retried.
     async fn release_claim(&self, page_id: Uuid) {
         if let Err(undo_err) = self.db.undo_indexing(page_id).await {
             error!(self.log, "failed to release the page claim";
-                   "page_id" => page_id.to_string(),
-                   "error" => undo_err.to_string()
-            );
+                   "page_id" => page_id.to_string(), "error" => undo_err.to_string());
         }
     }
 
-    /// Consume until shutdown, reconnecting with backoff across broker blips.
-    /// Only startup failure is fatal: stream errors are retried and shutdown
-    /// drains in-flight work.
     pub async fn index_loop(self: Arc<Self>, tk: CancellationToken) -> Result<(), AppError> {
         if tk.is_cancelled() {
             info!(
@@ -148,8 +131,6 @@ where
         .await?;
 
         loop {
-            // select! on cancellation and the consumer stream: whichever fires
-            // first wins, so a shutdown does not wait for the next message.
             tokio::select! {
                 _ = tk.cancelled() => {
                     info!(self.log, "Received shutdown signal, stopping consumer for queue"; "queue" => self.conf.queue_name.to_string());
@@ -168,9 +149,6 @@ where
 
                     info!(log, "Received message from queue"; "queue" => &queue_name, "payload_size" => delivery.data.len());
 
-                    // The semaphore caps concurrent indexing. Cancellation is
-                    // raced against acquiring it, otherwise shutdown would block
-                    // until an in-flight task released its permit.
                     let permit = tokio::select! {
                         Ok(p) = Arc::clone(&indx.limit).acquire_owned() => p,
                         _ = tk.cancelled() => {
@@ -181,13 +159,7 @@ where
 
                     let mut tasks = self.tasks.lock().await;
                     tasks.spawn(async move {
-                        // Held for the task's lifetime, which is what keeps
-                        // in-flight work within max_concurrent_tasks.
                         let _permit = permit;
-
-                        // Ack only after indexing succeeded, so a crash
-                        // mid-index leaves the message unacked and it returns
-                        // to the queue.
                         match indx.handler(delivery.data.clone()).await {
                             Ok(()) => {
                                 if let Err(err) = delivery.ack(BasicAckOptions::default()).await {
@@ -196,13 +168,14 @@ where
                             }
                             Err(err) => {
                                 let requeue = should_requeue(&err);
-                                match &err {
-                                    AppError::Database(db_err) => error!(log.clone(), "Database error"; "err" => %db_err, "queue" => queue_name.clone()),
-                                    AppError::Messaging(msg_err) => error!(log.clone(), "Messaging error"; "err" => %msg_err, "queue" => queue_name.clone()),
-                                    AppError::SerdeError(serde_err) => error!(log.clone(), "Serde error"; "err" => %serde_err, "queue" => queue_name.clone()),
-                                    AppError::Other(msg) => error!(log.clone(), "Other error"; "err" => msg, "queue" => queue_name.clone()),
-                                    AppError::ParseError(msg) => error!(log.clone(), "Parse error"; "err" => msg, "queue" => queue_name.clone()),
-                                }
+                                let (kind, detail) = match &err {
+                                    AppError::Database(e) => ("Database error", e.to_string()),
+                                    AppError::Messaging(e) => ("Messaging error", e.to_string()),
+                                    AppError::SerdeError(e) => ("Serde error", e.to_string()),
+                                    AppError::Other(e) => ("Other error", e.clone()),
+                                    AppError::ParseError(e) => ("Parse error", e.clone()),
+                                };
+                                error!(log.clone(), "{}", kind; "err" => detail, "queue" => queue_name.clone());
                                 if let Err(nack_err) = delivery.nack(BasicNackOptions { requeue, ..Default::default() }).await {
                                     error!(log.clone(), "NACK error"; "err" => %nack_err, "queue" => queue_name.clone());
                                 }
@@ -224,19 +197,15 @@ where
 
     pub async fn index_page(&self, page: Page) -> Result<(), AppError> {
         info!(self.log, "handling page for indexing";
-             "page_id" => page.id.to_string(),
-             "url_id" => page.url_id.to_string(),
-             "html_size" => page.html.len()
-        );
+             "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+             "html_size" => page.html.len());
         let html = page.html;
         let words = match tokio::task::spawn_blocking(move || parse(html)).await {
             Ok(Ok(words)) => words,
             Ok(Err(err)) => {
                 error!(self.log, "failed to parse page";
-                       "page_id" => page.id.to_string(),
-                       "url_id" => page.url_id.to_string(),
-                       "error" => err.to_string()
-                );
+                       "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                       "error" => err.to_string());
                 self.release_claim(page.id).await;
                 return Err(AppError::ParseError(format!(
                     "Failed to parse page: {}",
@@ -245,10 +214,8 @@ where
             }
             Err(err) => {
                 error!(self.log, "failed to spawn blocking task for parsing";
-                       "page_id" => page.id.to_string(),
-                       "url_id" => page.url_id.to_string(),
-                       "error" => err.to_string()
-                );
+                       "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                       "error" => err.to_string());
                 self.release_claim(page.id).await;
                 return Err(AppError::Other(format!(
                     "Failed to spawn blocking task: {}",
@@ -262,27 +229,19 @@ where
         })
         .await
         {
-            Ok(_) => {
-                info!(self.log, "wrote the word index for page";
-                     "page_id" => page.id.to_string(),
-                     "url_id" => page.url_id.to_string(),
-                     "word_count" => words.len()
-                );
-            }
+            Ok(_) => info!(self.log, "wrote the word index for page";
+                     "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                     "word_count" => words.len()),
             Err(err) => {
                 error!(self.log, "failed to batch words for page";
-                       "page_id" => page.id.to_string(),
-                       "url_id" => page.url_id.to_string(),
-                       "error" => err.to_string()
-                );
+                       "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                       "error" => err.to_string());
                 self.release_claim(page.id).await;
                 return Err(err);
             }
         }
 
-        // Publish before marking completion: the two writes cannot share a
-        // transaction, and a missing confirmation starves ranking while a
-        // duplicate is harmless. A publish failure releases the claim for retry.
+        // Publish before marking completion: a missing confirmation starves ranking, a duplicate is harmless.
         match retry_sync(self.conf.max_retries.max(1), || {
             serde_json::to_vec(&IndexConfirmation { page_id: page.id })
         }) {
@@ -295,42 +254,32 @@ where
                 .await
                 {
                     error!(self.log, "failed to publish index confirmation";
-                           "page_id" => page.id.to_string(),
-                           "url_id" => page.url_id.to_string(),
-                           "error" => err.to_string()
-                    );
+                           "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                           "error" => err.to_string());
                     self.release_claim(page.id).await;
                     return Err(err);
                 }
             }
             Err(err) => {
                 error!(self.log, "failed to serialize index confirmation";
-                       "page_id" => page.id.to_string(),
-                       "url_id" => page.url_id.to_string(),
-                       "error" => err.to_string()
-                );
+                       "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                       "error" => err.to_string());
                 self.release_claim(page.id).await;
                 return Err(AppError::SerdeError(err));
             }
         }
 
-        // No retry here: NotFound is permanent, and a transient failure is
-        // recoverable because releasing the claim lets the sweep redeliver it.
         if let Err(err) = self.db.mark_indexed(page.id).await {
             error!(self.log, "failed to mark page as indexed";
-                   "page_id" => page.id.to_string(),
-                   "url_id" => page.url_id.to_string(),
-                   "error" => err.to_string()
-            );
+                   "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+                   "error" => err.to_string());
             self.release_claim(page.id).await;
             return Err(err);
         }
 
         info!(self.log, "successfully indexed page";
-             "page_id" => page.id.to_string(),
-             "url_id" => page.url_id.to_string(),
-             "word_count" => words.len()
-        );
+             "page_id" => page.id.to_string(), "url_id" => page.url_id.to_string(),
+             "word_count" => words.len());
 
         Ok(())
     }

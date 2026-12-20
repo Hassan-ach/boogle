@@ -78,29 +78,11 @@ func LoadConfig() (*Config, error) {
 	return c, nil
 }
 
-// redacted is a copy safe to print. Config holds three credentials, and the
-// startup dump this replaces went to stdout where it lands in whatever collects
-// the container's output, so the struct itself is no longer formattable by
-// accident -- every password type carries a String method that redacts, and
-// Config carries one too. A password reaching a log now has to be asked for
-// explicitly.
-// Redacted returns a copy of the config with every password replaced by a fixed
-// marker. With Password typed as Secret it is already safe to print, so this is
-// only about being explicit at the call site.
 func (c Config) Redacted() Config {
 	return c
 }
 
 // Secret is a password that cannot be printed by accident.
-//
-// fmt reaches String() for %v, %+v and %s, and GoString() for %#v, so both are
-// implemented. Leaving %#v to the default would defeat the point: %#v prints
-// the raw string with its type name, which is the verb a developer reaches for
-// when debugging why a connection is refused -- exactly the moment the value
-// would otherwise be pasted into an issue.
-//
-// The zero value is an unset password, not the literal word "redacted", since
-// marking an absent password would imply one is configured where there is none.
 type Secret string
 
 func (s Secret) String() string {
@@ -110,18 +92,10 @@ func (s Secret) String() string {
 	return "[redacted]"
 }
 
-// GoString covers the %#v verb. See Secret.
 func (s Secret) GoString() string {
 	return s.String()
 }
 
-// LogValue covers slog handling Secret as a whole attribute.
-//
-// MarshalJSON covers it nested inside a struct, which LogValue does not: slog
-// only resolves LogValuer on the attribute itself, then falls back to encoding/
-// json for the fields of a struct. Both are needed, and the spider's production
-// logger is exactly the case that needs the second -- Config goes out as an
-// attribute, so its passwords are nested fields.
 func (s Secret) LogValue() slog.Value {
 	if s == "" {
 		return slog.StringValue("")
@@ -129,21 +103,14 @@ func (s Secret) LogValue() slog.Value {
 	return slog.StringValue("[redacted]")
 }
 
-// MarshalJSON covers the nested case. See Secret.
 func (s Secret) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s.String())
 }
 
-// Reveal returns the underlying password. It is deliberately a separate call so
-// that handing a secret to a client is a visible decision at the call site
-// rather than an implicit conversion.
 func (s Secret) Reveal() string {
 	return string(s)
 }
 
-// loadPolicyConfig starts from policy.DefaultConfig and overrides only the fields
-// an operator can reasonably be expected to change, so a new policy knob is
-// usable without an environment variable and the two defaults cannot drift.
 func loadPolicyConfig() policy.Config {
 	c := policy.DefaultConfig()
 
@@ -175,9 +142,6 @@ func loadPolicyConfig() policy.Config {
 	return c
 }
 
-// secondsWithDefault reads a duration expressed in whole seconds. A missing,
-// unparseable, zero or negative value silently falls back and says so on stdout:
-// a bad tuning value should not stop the spider from starting.
 func secondsWithDefault(key string, fallback time.Duration) time.Duration {
 	raw := getWithDefault(key, "")
 	if raw == "" {
@@ -192,21 +156,13 @@ func secondsWithDefault(key string, fallback time.Duration) time.Duration {
 }
 
 func loadRabbitMqConfig() RabbitMqConfig {
-
-	protocol := getWithDefault("RABBITMQ_PROTOCOL", "amqp")
-	user := getWithDefault("RABBITMQ_USER", "guest")
-	password := Secret(getWithDefault("RABBITMQ_PASSWORD", "guest"))
-	host := getWithDefault("RABBITMQ_HOST", "localhost")
-	port := getIntWithDefault("RABBITMQ_PORT", 5672)
-	jobQueue := jobQueueName()
-
 	return RabbitMqConfig{
-		protocol,
-		user,
-		password,
-		host,
-		port,
-		jobQueue,
+		Protocol: getWithDefault("RABBITMQ_PROTOCOL", "amqp"),
+		User:     getWithDefault("RABBITMQ_USER", "guest"),
+		Password: Secret(getWithDefault("RABBITMQ_PASSWORD", "guest")),
+		Host:     getWithDefault("RABBITMQ_HOST", "localhost"),
+		Port:     getIntWithDefault("RABBITMQ_PORT", 5672),
+		JobQueue: jobQueueName(),
 	}
 }
 
@@ -218,64 +174,40 @@ func loadStoreConfig() StoreConfig {
 }
 
 func loadDatabaseConfig() PSQLConfig {
-	host := getWithDefault("PG_HOST", "localhost")
-	port := getIntWithDefault("PG_PORT", 5432)
-	user := getWithDefault("PG_USER", "admin")
-	password := Secret(getWithDefault("PG_PASSWORD", "1234"))
-	dbname := getWithDefault("PG_DBNAME", "se")
-	maxOpenConns := getIntWithDefault("PG_MAX_OPEN_CONNS", 20)
-	maxIdleConns := getIntWithDefault("PG_MAX_IDLE_CONNS", 20)
-	maxConnLifetime := getIntWithDefault("PG_MAX_CONN_LIFETIME", 0)
-	batchSize := getIntWithDefault("PG_BATCH_SIZE", 30)
-
 	return PSQLConfig{
-		Host:            host,
-		Port:            port,
-		User:            user,
-		DBname:          dbname,
-		Password:        password,
-		MaxOpenConns:    maxOpenConns,
-		MaxIdleConns:    maxIdleConns,
-		MaxConnLifetime: time.Second * time.Duration(maxConnLifetime),
-		BatchSize:       batchSize,
+		Host:            getWithDefault("PG_HOST", "localhost"),
+		Port:            getIntWithDefault("PG_PORT", 5432),
+		User:            getWithDefault("PG_USER", "admin"),
+		Password:        Secret(getWithDefault("PG_PASSWORD", "1234")),
+		DBname:          getWithDefault("PG_DBNAME", "se"),
+		MaxOpenConns:    getIntWithDefault("PG_MAX_OPEN_CONNS", 20),
+		MaxIdleConns:    getIntWithDefault("PG_MAX_IDLE_CONNS", 20),
+		MaxConnLifetime: time.Second * time.Duration(getIntWithDefault("PG_MAX_CONN_LIFETIME", 0)),
+		BatchSize:       getIntWithDefault("PG_BATCH_SIZE", 30),
 	}
 }
 
 func loadRedisConfig() RedisConfig {
-	addr := getWithDefault("REDIS_ADDR", "localhost")
-	password := Secret(getWithDefault("REDIS_PASSWORD", ""))
-	db := getIntWithDefault("REDIS_DB", 1)
-	port := getIntWithDefault("REDIS_PORT", 6379)
-
 	return RedisConfig{
-		Addr:     addr,
-		Password: password,
-		Port:     port,
-		DB:       db,
+		Addr:     getWithDefault("REDIS_ADDR", "localhost"),
+		Password: Secret(getWithDefault("REDIS_PASSWORD", "")),
+		Port:     getIntWithDefault("REDIS_PORT", 6379),
+		DB:       getIntWithDefault("REDIS_DB", 1),
 	}
 }
 
 func loadAppConfig() AppConfig {
-	maxCrawlers := getIntWithDefault("MAX_CRAWLERS", 20)
-	httpTimeout := getIntWithDefault("HTTP_TIMEOUT", 60)
-	crawlerTimeout := getIntWithDefault("CRAWLER_TIMEOUT", 60)
-	maxConcurrentFetch := getIntWithDefault("MAX_CONCURRENT_FETCH", 200)
-	logsPath := getWithDefault("LOGS_PATH", "./logs.json")
-	clawlerDelay := getIntWithDefault("CRAWLER_DELAY", 200)
-	jobQueue := jobQueueName()
 	return AppConfig{
-		MaxCrawlers:        maxCrawlers,
-		CrawlerTimeout:     crawlerTimeout,
-		HttpTimeout:        httpTimeout,
-		MaxConcurrentFetch: maxConcurrentFetch,
-		LogsPath:           logsPath,
-		ClawlerDelay:       clawlerDelay,
-		JobQueue:           jobQueue,
+		MaxCrawlers:        getIntWithDefault("MAX_CRAWLERS", 20),
+		CrawlerTimeout:     getIntWithDefault("CRAWLER_TIMEOUT", 60),
+		HttpTimeout:        getIntWithDefault("HTTP_TIMEOUT", 60),
+		MaxConcurrentFetch: getIntWithDefault("MAX_CONCURRENT_FETCH", 200),
+		LogsPath:           getWithDefault("LOGS_PATH", "./logs.json"),
+		ClawlerDelay:       getIntWithDefault("CRAWLER_DELAY", 200),
+		JobQueue:           jobQueueName(),
 	}
 }
 
-// jobQueueName returns the queue the indexer consumes; RABBITMQ_QUEUE wins over
-// RABBITMQ_JOB_QUEUE, and the default matches the indexer.
 func jobQueueName() string {
 	if queue := os.Getenv("RABBITMQ_QUEUE"); queue != "" {
 		return queue

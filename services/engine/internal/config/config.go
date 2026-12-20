@@ -11,10 +11,8 @@ type Config struct {
 }
 
 func LoadConfig() (*Config, error) {
-	c := &Config{
+	return &Config{
 		Ranker: ranker.NewRankingConfig(),
 		Store:  store.NewStoreConfig(),
-	}
-
-	return c, nil
+	}, nil
 }

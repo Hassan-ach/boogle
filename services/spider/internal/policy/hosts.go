@@ -23,8 +23,6 @@ type RobotsFetcher func(ctx context.Context, url string) ([]byte, int, error)
 
 var defaultRobotsTimeout = 10 * time.Second
 
-// Robots bodies are read through a LimitReader at this size, so a host serving
-// an enormous or endless robots.txt cannot exhaust the spider's memory.
 const maxRobotsBytes = 1 << 20
 
 func (m *PolicyManager) WithRobotsFetcher(f RobotsFetcher) *PolicyManager {
@@ -43,11 +41,6 @@ func (m *PolicyManager) WithRobotsClient(client *http.Client) *PolicyManager {
 	return &cp
 }
 
-// robotsFetcherFrom adapts utils.GetReq to the RobotsFetcher shape, so robots
-// requests go out over the same HTTP path as every other fetch and pick up its
-// Accept and Accept-Language headers. The Accept-Language hint matters here:
-// the index is English only, and a robots.txt is the one resource where a
-// site will happily serve a different set of rules per language.
 func robotsFetcherFrom(client *http.Client, userAgent string) RobotsFetcher {
 	if client == nil {
 		client = &http.Client{Timeout: defaultRobotsTimeout}
@@ -64,18 +57,12 @@ func robotsFetcherFrom(client *http.Client, userAgent string) RobotsFetcher {
 		if err != nil {
 			return nil, 0, fmt.Errorf("fetch robots: %w", err)
 		}
-		// 429 and 5xx are returned rather than raised: EnsureHost branches on the
-		// status to put the host into cooldown instead of treating it as dead.
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
 			return nil, res.StatusCode, nil
 		}
 		if res.StatusCode != http.StatusOK {
 			return nil, res.StatusCode, fmt.Errorf("robots %s returned %d", rawURL, res.StatusCode)
 		}
-		// utils.GetReq reads one byte past the limit so a caller can detect an
-		// oversized body, which the content path relies on. There is nothing to
-		// detect here: a truncated robots.txt still yields the rules at its front,
-		// so trim back to the cap rather than let the bound creep by one byte.
 		body := res.Body
 		if len(body) > maxRobotsBytes {
 			body = body[:maxRobotsBytes]
@@ -121,10 +108,6 @@ func (m *PolicyManager) EnsureHost(ctx context.Context, host string) (state.Host
 		return state.HostState{}, &robotsRefusedError{host: host, status: status, reason: reason}
 	}
 
-	// Match agents against the string actually sent on the wire, not the
-	// configured token. defaultUserAgent appends a version and contact to a bare
-	// token, so "BoogleBot" reaches robots.txt as "BoogleBot/1.0 (+...)" and a
-	// site naming only the bare token would otherwise match nothing.
 	robots := parseRobots(string(body), defaultUserAgent(m.cfg))
 
 	delay := time.Duration(robots.CrawlDelay) * time.Second
@@ -234,14 +217,7 @@ type robotsRules struct {
 	delay    int
 }
 
-// parseRobots reads robots.txt into the rules that apply to userAgent.
-//
-// active is the set of groups a bare Allow/Disallow/Crawl-delay line feeds, which
-// is how the format scopes rules to the user-agent lines above them. At the end
-// every group whose name matches userAgent, plus "*", is merged by union and the
-// largest crawl-delay wins. Merging all matches is deliberately more permissive
-// than the spec's "pick the most specific group": a site that splits rules across
-// two of our agent names should end up restricted, not ignored.
+// parseRobots merges every group whose agent matches userAgent or "*", taking the largest crawl-delay.
 func parseRobots(txt, userAgent string) *RobotsFile {
 	const wildcardAgent = "*"
 
@@ -397,11 +373,6 @@ func (m *PolicyManager) WithSiteMapResolver(r SiteMapResolver) *PolicyManager {
 	return &cp
 }
 
-// discoverSiteMaps resolves and enqueues a host's sitemaps. ClaimSiteMaps makes
-// this safe to call on every EnsureHost: the claim is keyed on the robots fetch
-// time, so only the spider that fetched robots first does the work. The cost of
-// a lost race is that sitemaps may be queued twice, which the frontier tolerates;
-// the cost of skipping the claim would be never resolving them at all.
 func (m *PolicyManager) discoverSiteMaps(ctx context.Context, st state.HostState) {
 	if m.resolveSiteMaps == nil || len(st.SiteMaps) == 0 {
 		return

@@ -1,5 +1,5 @@
 use dotenv::from_path;
-use std::{env, time::Duration};
+use std::{env, str::FromStr, time::Duration};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -40,25 +40,38 @@ pub struct AppConfig {
     pub confirmation_queue_name: String,
 }
 
+fn required(key: &str) -> String {
+    env::var(key).unwrap_or_else(|_| panic!("{key} must be set"))
+}
+
+fn strict<T: FromStr>(key: &str, default: &str) -> T {
+    env::var(key)
+        .unwrap_or_else(|_| default.to_string())
+        .parse()
+        .unwrap_or_else(|_| panic!("{key} must be a number"))
+}
+
+fn lenient<T: FromStr>(key: &str, default: T) -> T {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
 pub fn load_config(env_path: String) -> Config {
     if let Err(e) = from_path(&env_path) {
         eprintln!("Could not load .env file: {}", e);
     }
 
-    let app = load_app_config();
-    let psql = load_psql_config();
-    let rabbit = load_rabbit_config();
-    let mut config = Config { app, psql, rabbit };
+    let mut config = Config {
+        app: load_app_config(),
+        psql: load_psql_config(),
+        rabbit: load_rabbit_config(),
+    };
     sanitize(&mut config);
     config
 }
 
-/// Rejects values that would wedge or crash a worker at runtime.
-///
-/// A zero batch size makes `slice::chunks` panic inside an async task, and a zero
-/// semaphore slot count means the consumer never gets a permit. Both are typos in
-/// an env file, so they are corrected loudly at startup rather than left to
-/// surface as a hang or an abort later.
 fn sanitize(config: &mut Config) {
     if config.psql.word_batch_size == 0 {
         eprintln!("WORD_BATCH_SIZE must be at least 1; using 1000");
@@ -83,103 +96,43 @@ fn sanitize(config: &mut Config) {
 }
 
 fn load_app_config() -> AppConfig {
-    let log_path = env::var("LOG_PATH").unwrap_or_else(|_| "indexer.log".to_string());
-    let queue_name = env::var("RABBITMQ_QUEUE").unwrap_or_else(|_| "indexer.jobs".to_string());
-    let max_concurrent_tasks = env::var("PG_MAX_CONNECTIONS")
-        .unwrap_or_else(|_| "10".to_string())
-        .parse::<usize>()
-        .expect("PG_MAX_CONNECTIONS must be a number");
-    let sweep_interval = Duration::from_secs(
-        env::var("SWEEP_INTERVAL_SECONDS")
-            .unwrap_or_else(|_| "300".into())
-            .parse()
-            .unwrap_or(300),
-    );
-    let sweep_grace = Duration::from_secs(
-        env::var("SWEEP_GRACE_SECONDS")
-            .unwrap_or_else(|_| "600".into())
-            .parse()
-            .unwrap_or(600),
-    );
-    let confirmation_queue_name = env::var("RABBITMQ_CONFIRMATION_QUEUE")
-        .unwrap_or_else(|_| "indexer.confirmations".to_string());
-    let sweep_batch_size = env::var("SWEEP_BATCH_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(500);
-    let max_index_attempts = env::var("MAX_INDEX_ATTEMPTS")
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(3);
-    let max_retries = env::var("MAX_RETRIES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3);
-
     AppConfig {
-        log_path,
-        queue_name,
-        max_concurrent_tasks,
-        sweep_grace,
-        sweep_interval,
-        sweep_batch_size,
-        max_index_attempts,
-        max_retries,
-        confirmation_queue_name,
+        log_path: lenient("LOG_PATH", "indexer.log".to_string()),
+        queue_name: lenient("RABBITMQ_QUEUE", "indexer.jobs".to_string()),
+        max_concurrent_tasks: strict("PG_MAX_CONNECTIONS", "10"),
+        sweep_interval: Duration::from_secs(lenient("SWEEP_INTERVAL_SECONDS", 300)),
+        sweep_grace: Duration::from_secs(lenient("SWEEP_GRACE_SECONDS", 600)),
+        sweep_batch_size: lenient("SWEEP_BATCH_SIZE", 500),
+        max_index_attempts: lenient("MAX_INDEX_ATTEMPTS", 3),
+        max_retries: lenient("MAX_RETRIES", 3),
+        confirmation_queue_name: lenient(
+            "RABBITMQ_CONFIRMATION_QUEUE",
+            "indexer.confirmations".to_string(),
+        ),
     }
 }
 
 fn load_psql_config() -> PsqlConfig {
-    let url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let max_connections = env::var("PG_MAX_CONNECTIONS")
-        .unwrap_or_else(|_| "10".to_string())
-        .parse::<u32>()
-        .expect("PG_MAX_CONNECTIONS must be a number");
-    let min_connections = env::var("PG_MIN_CONNECTIONS")
-        .unwrap_or_else(|_| "2".to_string())
-        .parse::<u32>()
-        .expect("PG_MIN_CONNECTIONS must be a number");
-    let acquire_timeout = env::var("ACQUIRE_TIMEOUT_SECONDS")
-        .unwrap_or_else(|_| "5".to_string())
-        .parse::<u64>()
-        .expect("ACQUIRE_TIMEOUT_SECONDS must be a number");
-    let lock_timeout_ms = env::var("PG_LOCK_TIMEOUT_MS")
-        .unwrap_or_else(|_| "5000".to_string())
-        .parse::<u64>()
-        .expect("PG_LOCK_TIMEOUT_MS must be a number");
-    let statement_timeout_ms = env::var("PG_STATEMENT_TIMEOUT_MS")
-        .unwrap_or_else(|_| "60000".to_string())
-        .parse::<u64>()
-        .expect("PG_STATEMENT_TIMEOUT_MS must be a number");
-    let word_batch_size = env::var("WORD_BATCH_SIZE")
-        .unwrap_or_else(|_| "1000".to_string())
-        .parse::<usize>()
-        .expect("WORD_BATCH_SIZE must be a number");
-    let page_word_batch_size = env::var("PAGE_WORD_BATCH_SIZE")
-        .unwrap_or_else(|_| "500".to_string())
-        .parse::<usize>()
-        .expect("PAGE_WORD_BATCH_SIZE must be a number");
     PsqlConfig {
-        url,
-        max_connections,
-        min_connections,
-        acquire_timeout_seconds: std::time::Duration::from_secs(acquire_timeout),
-        lock_timeout_ms,
-        statement_timeout_ms,
-        word_batch_size,
-        page_word_batch_size,
+        url: required("DATABASE_URL"),
+        max_connections: strict("PG_MAX_CONNECTIONS", "10"),
+        min_connections: strict("PG_MIN_CONNECTIONS", "2"),
+        acquire_timeout_seconds: Duration::from_secs(strict("ACQUIRE_TIMEOUT_SECONDS", "5")),
+        lock_timeout_ms: strict("PG_LOCK_TIMEOUT_MS", "5000"),
+        statement_timeout_ms: strict("PG_STATEMENT_TIMEOUT_MS", "60000"),
+        word_batch_size: strict("WORD_BATCH_SIZE", "1000"),
+        page_word_batch_size: strict("PAGE_WORD_BATCH_SIZE", "500"),
     }
 }
 
 fn load_rabbit_config() -> RabbitConfig {
-    let url = env::var("RABBITMQ_URL").expect("RABBITMQ_URL must be set");
-    let queue = env::var("RABBITMQ_QUEUE").unwrap_or_else(|_| "indexer.jobs".to_string());
-    let confirmation_queue_name = env::var("RABBITMQ_CONFIRMATION_QUEUE")
-        .unwrap_or_else(|_| "indexer.confirmations".to_string());
     RabbitConfig {
-        url,
-        queue,
-        confirmation_queue_name,
+        url: required("RABBITMQ_URL"),
+        queue: lenient("RABBITMQ_QUEUE", "indexer.jobs".to_string()),
+        confirmation_queue_name: lenient(
+            "RABBITMQ_CONFIRMATION_QUEUE",
+            "indexer.confirmations".to_string(),
+        ),
     }
 }
 

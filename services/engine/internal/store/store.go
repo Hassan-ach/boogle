@@ -21,41 +21,29 @@ import (
 )
 
 type Store interface {
-	// GetData returns the top CandidateLimit matches for the query. Pagination
-	// and final ordering are the ranker's and handler's job: the SQL pass cannot
-	// see the TF-IDF/PageRank blend.
 	GetData(c context.Context, words []string) (*Data, error)
-	// GetTotalResults counts every page matching any query word.
 	GetTotalResults(c context.Context, query []string) (int, error)
 	PageSize() int
 }
 
-// Data is one query's worth of loaded state. The mappers come from the same load
-// as Pages, which is what lets the ranker index into a dense matrix and why it
-// panics on a missing entry rather than skipping.
 type Data struct {
 	Pages      []*model.Page
 	Idf        map[string]float64
 	WordMapper util.Mapper[string]
 	PageMapper util.Mapper[uuid.UUID]
 }
+
 type PsqlStore struct {
 	conn *sql.DB
 	conf store.StoreConfig
 }
 
-// NewStore opens the pool and pings. Both failures are fatal: the engine serves
-// nothing without Postgres, and failing at boot surfaces the misconfiguration
-// instead of returning empty result pages to every query.
 func NewStore(conf store.StoreConfig) PsqlStore {
-	// Built with url.URL so a password containing '@', ':' or '/' is escaped
-	// instead of changing the connection target.
 	conn, err := sql.Open("postgres", connectionString(conf))
 	if err != nil {
 		panic(fmt.Sprintf("Failed to open database connection: %v", err))
 	}
 
-	// A black-holed host must fail boot quickly instead of hanging forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err = conn.PingContext(ctx); err != nil {
@@ -65,20 +53,10 @@ func NewStore(conf store.StoreConfig) PsqlStore {
 	conn.SetMaxOpenConns(conf.DB.MaxOpenConns)
 	conn.SetMaxIdleConns(conf.DB.MaxIdleConns)
 
-	return PsqlStore{
-		conn: conn,
-		conf: conf,
-	}
+	return PsqlStore{conn: conn, conf: conf}
 }
 
-// GetData returns the candidate window for the given query words.
-//
-// Ranking happens in SQL rather than in Go: the CTE groups by page, counts
-// distinct matching words and aggregates each page's tf/idf pairs, then orders by
-// that count. The result is capped at CandidateLimit, and the Go side re-ranks
-// that whole window with cosine similarity before the handler slices it into
-// pages. Ordering here is the coarse pass (coverage, then PageRank); the engine's
-// blend is the fine one.
+// GetData returns the candidate window for the given query words, ranked coarsely in SQL.
 func (s PsqlStore) GetData(c context.Context, words []string) (*Data, error) {
 	sql := `
 		WITH ranked AS (
@@ -115,20 +93,14 @@ func (s PsqlStore) GetData(c context.Context, words []string) (*Data, error) {
 
 	candidateLimit := s.conf.CandidateLimit
 	if candidateLimit < 1 {
-		// A hand-built config must not turn every search into LIMIT 0.
 		candidateLimit = 100
 	}
 
-	rows, err := s.conn.QueryContext(
-		c,
-		sql,
-		pq.Array(words),
-		candidateLimit,
-	)
+	rows, err := s.conn.QueryContext(c, sql, pq.Array(words), candidateLimit)
 	if err != nil {
 		return nil, apperror.Internal(fmt.Errorf("failed to execute query: %w", err))
 	}
-	defer func() { _ = rows.Close() }()
+	defer rows.Close()
 
 	wordIdf := make(map[string]float64, len(words))
 	pgs := make([]*model.Page, 0, s.conf.CandidateLimit)
@@ -146,23 +118,14 @@ func (s PsqlStore) GetData(c context.Context, words []string) (*Data, error) {
 			wordSet []model.Word
 		)
 
-		err := rows.Scan(&id, &url, &prScore, &metadata, &word_count, &word_set)
-		if err != nil {
+		if err := rows.Scan(&id, &url, &prScore, &metadata, &word_count, &word_set); err != nil {
 			return nil, apperror.Internal(fmt.Errorf("failed to scan data: %w", err))
 		}
-
-		err = json.Unmarshal(metadata, &meta)
-		if err != nil {
-			return nil, apperror.Internal(
-				fmt.Errorf("failed to unmarshal metadata for url %s: %w", url, err),
-			)
+		if err := json.Unmarshal(metadata, &meta); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("failed to unmarshal metadata for url %s: %w", url, err))
 		}
-
-		err = json.Unmarshal(word_set, &wordSet)
-		if err != nil {
-			return nil, apperror.Internal(
-				fmt.Errorf("failed to unmarshal word set for url %s: %w", url, err),
-			)
+		if err := json.Unmarshal(word_set, &wordSet); err != nil {
+			return nil, apperror.Internal(fmt.Errorf("failed to unmarshal word set for url %s: %w", url, err))
 		}
 		page := &model.Page{
 			ID:       id,
@@ -202,9 +165,6 @@ func (s PsqlStore) GetData(c context.Context, words []string) (*Data, error) {
 	}, nil
 }
 
-// GetTotalResults counts every page matching any query word, not just the window
-// GetData returns. The handler divides this by PageSize so the UI reports the
-// number of pages, not one page per match.
 func (s PsqlStore) GetTotalResults(c context.Context, query []string) (int, error) {
 	sql := `
 		SELECT COUNT(DISTINCT p.id)
@@ -225,12 +185,10 @@ func (s PsqlStore) GetTotalResults(c context.Context, query []string) (int, erro
 	return total, nil
 }
 
-// PageSize is the number of results rendered per page.
 func (s PsqlStore) PageSize() int {
 	return s.conf.PageSize
 }
 
-// connectionString builds a libpq URL without manual escaping.
 func connectionString(conf store.StoreConfig) string {
 	u := url.URL{
 		Scheme: "postgres",

@@ -18,28 +18,16 @@ func main() {
 	conf, _ := config.LoadConfig()
 
 	spider := spider.NewSpider(conf)
-	defer func() {
-		spider.Close()
-	}()
+	defer spider.Close()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	go spider.Start([]string{
-		"https://en.wikipedia.org/wiki/Hairy_ball_theorem",
-		"https://en.wikipedia.org/wiki/Main_Page",
-		"https://en.wikipedia.org/wiki/Mathematics",
-		"https://en.wikipedia.org/wiki/Theoretical_computer_science",
-
-		"https://www.wikidata.org/wiki/Wikidata:Main_Page",
-		"https://archive.org/",
-
-		"https://github.com/trending",
-		"https://stackoverflow.com/",
-		"https://news.ycombinator.com/",
-
-		"https://news.mit.edu/",
-		"https://www.bbc.com/news",
-		"https://www.reuters.com",
+		"https://en.wikipedia.org/wiki/Hairy_ball_theorem", "https://en.wikipedia.org/wiki/Main_Page",
+		"https://en.wikipedia.org/wiki/Mathematics", "https://en.wikipedia.org/wiki/Theoretical_computer_science",
+		"https://www.wikidata.org/wiki/Wikidata:Main_Page", "https://archive.org/",
+		"https://github.com/trending", "https://stackoverflow.com/", "https://news.ycombinator.com/",
+		"https://news.mit.edu/", "https://www.bbc.com/news", "https://www.reuters.com",
 	})
 	<-sigs
 	fmt.Println("Exiting gracefully")

@@ -8,9 +8,6 @@ import (
 	"github.com/Hassan-ach/boogle/services/engine/internal/util"
 )
 
-// less breaks score ties deterministically, ending at the page ID. Without that
-// final key, two pages with identical scores could swap between requests and
-// make pagination repeat or skip results.
 func less(a, b *model.Page) bool {
 	switch {
 	case a.GlobalScore != b.GlobalScore:
@@ -26,8 +23,6 @@ func less(a, b *model.Page) bool {
 	}
 }
 
-// sort blends each page's TF-IDF score with its PageRank into GlobalScore:
-// factor weights TF-IDF and 1-factor weights PageRank. Callers pass 0.5.
 func sort(pages map[*model.Page]float64,
 	factor float64,
 ) ([]*model.Page, error) {
@@ -51,9 +46,6 @@ func sort(pages map[*model.Page]float64,
 	return pgs, nil
 }
 
-// docVector builds a length-N TF-IDF vector indexed by the word mapper. Words the
-// mapper does not know panic: the mapper is built from the same corpus, so a miss
-// means the store returned data the indexer never wrote.
 func docVector(
 	page *model.Page,
 	wordIdf map[string]float64,

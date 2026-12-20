@@ -54,12 +54,7 @@ type Spider struct {
 }
 
 func NewSpider(conf *config.Config) *Spider {
-	// The crawler dials addresses supplied by arbitrary pages, so the transport
-	// refuses non-public destinations (loopback, RFC 1918, link-local, metadata
-	// service, container network names) instead of relying on the policy layer,
-	// which only sees the URL string. Proxy support is deliberately off:
-	// a proxy would be dialed through the same guard and an operator-configured
-	// proxy is not part of this deployment.
+	// The transport refuses non-public destinations; proxy support is deliberately off.
 	httpClient := &http.Client{
 		Timeout: time.Duration(conf.App.HttpTimeout) * time.Second,
 		Transport: &http.Transport{
@@ -80,11 +75,7 @@ func NewSpider(conf *config.Config) *Spider {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	cache := store.NewRedisClient(conf.Store.Cache)
-	crawlState := state.NewRedisState(
-		cache.Conn(),
-		conf.Policy.RedisPrefix,
-		conf.Policy.URLStateTTL,
-	)
+	crawlState := state.NewRedisState(cache.Conn(), conf.Policy.RedisPrefix, conf.Policy.URLStateTTL)
 
 	policyManager := policy.New(conf.Policy, crawlState, logger.Logger).
 		WithFetchClient(httpClient).
@@ -109,8 +100,7 @@ func NewSpider(conf *config.Config) *Spider {
 		logger:         logger,
 	}
 
-	// config is a *config.Config, whose String redacts, so this cannot print a
-	// password even though it dumps the whole struct.
+	// config is a *config.Config, whose String redacts, so this cannot print a password.
 	logger.Info("Spider initialized", "config", conf.Redacted())
 
 	return s
@@ -118,13 +108,7 @@ func NewSpider(conf *config.Config) *Spider {
 
 func (s *Spider) Start(startUrls []string) {
 	if err := s.store.Init(startUrls); err != nil {
-		s.logger.Error(
-			"Failed to initialize store with start URLs",
-			"component",
-			"store",
-			"error",
-			err,
-		)
+		s.logger.Error("Failed to initialize store with start URLs", "component", "store", "error", err)
 		return
 	}
 
@@ -151,8 +135,6 @@ func (s *Spider) Close() {
 	s.logger.Close()
 }
 
-// channelFor returns the crawler's long-lived AMQP channel, opening one on first
-// use. A channel is not shared between goroutines, so the id is the key.
 func (s *Spider) channelFor(crawlerID int) (messaging.MessagingChannel, error) {
 	if existing, ok := s.channels.Load(crawlerID); ok {
 		return existing.(messaging.MessagingChannel), nil
@@ -170,7 +152,6 @@ func (s *Spider) channelFor(crawlerID int) (messaging.MessagingChannel, error) {
 	return actual.(messaging.MessagingChannel), nil
 }
 
-// dropChannel discards a broken channel so the next round reopens one.
 func (s *Spider) dropChannel(crawlerID int) {
 	if existing, ok := s.channels.LoadAndDelete(crawlerID); ok {
 		existing.(messaging.MessagingChannel).Close()
@@ -195,14 +176,10 @@ func (s *Spider) crawler(crawler_id int) {
 
 const requeueDelay = 30 * time.Second
 
-// bookkeepingContext survives the crawl deadline so bookkeeping writes still land
-// after a timed-out fetch or a slow persist has spent the crawl's context.
 func bookkeepingContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
-// deferCrawl parks a URL for a short retry without touching its attempt budget.
-// Used for infrastructure failures that say nothing about the URL itself.
 func (s *Spider) deferCrawl(ctx context.Context, rawURL string, logger *slog.Logger) {
 	rctx, cancel := bookkeepingContext(ctx)
 	defer cancel()
@@ -212,9 +189,6 @@ func (s *Spider) deferCrawl(ctx context.Context, rawURL string, logger *slog.Log
 	}
 }
 
-// requeue returns a popped URL to the frontier and spends one attempt from the
-// same budget a failed fetch uses. PopFrontier removes an entry unconditionally,
-// so any failure before the page is persisted must put the URL back.
 func (s *Spider) requeue(ctx context.Context, rawURL string, logger *slog.Logger) {
 	rctx, cancel := bookkeepingContext(ctx)
 	defer cancel()
@@ -255,9 +229,6 @@ func (s *Spider) crawl(crawler_id int) {
 
 	rawUrl := next.URL
 
-	// The visited set is keyed by the canonical form, so fetch, persist and
-	// retire the same spelling or a rediscovered page is stored twice under two
-	// identities.
 	if canonical, ok := utils.CanonicalizeUrl(rawUrl, ""); ok {
 		rawUrl = canonical
 	}
@@ -287,8 +258,7 @@ func (s *Spider) crawl(crawler_id int) {
 		logger.Debug("URL deferred", "url", rawUrl, "reason", verdict.Reason, "until", verdict.Until)
 		return
 	case policy.Skip:
-		// PopFrontier is destructive. A future Until means "not now", not "never":
-		// retiring it would blacklist a host that was transiently cold or over budget.
+		// PopFrontier is destructive: a future Until means "not now", not "never".
 		if !verdict.Until.IsZero() && verdict.Until.After(s.policy.Now()) {
 			pctx, cancel := bookkeepingContext(ctx)
 			err := s.policy.Park(pctx, rawUrl, verdict.Until)
@@ -340,8 +310,7 @@ func (s *Spider) crawl(crawler_id int) {
 		}
 		return
 	}
-	// Storage identity stays the fetched URL: an `og:url` is display metadata,
-	// not a say in which `urls`/`pages` row the document lands in.
+	// Storage identity stays the fetched URL: an og:url is display metadata.
 	page.URL = rawUrl
 	page.StatusCode = out.StatusCode
 	page.HTML = body
@@ -357,17 +326,8 @@ func (s *Spider) crawl(crawler_id int) {
 		return
 	}
 
-	logger.Info(
-		"Successfully processed page",
-		"url",
-		page.URL,
-		"status_code",
-		page.StatusCode,
-		"links_found",
-		len(page.Links),
-		"image_count",
-		len(page.Images),
-	)
+	logger.Info("Successfully processed page", "url", page.URL, "status_code", page.StatusCode,
+		"links_found", len(page.Links), "image_count", len(page.Images))
 
 	admitted, refused := s.policy.AdmitLinks(ctx, page.Links)
 	byReason := make(map[policy.Reason]int, len(refused))
@@ -387,8 +347,7 @@ func (s *Spider) crawl(crawler_id int) {
 		return
 	}
 
-	// Publish before retiring so a failed publish leaves the URL reclaimable
-	// for a full retry.
+	// Publish before retiring so a failed publish leaves the URL reclaimable for a full retry.
 	pubctx, pcancel := bookkeepingContext(ctx)
 	err = queue.Publish(
 		pubctx,
@@ -397,13 +356,9 @@ func (s *Spider) crawl(crawler_id int) {
 	)
 	pcancel()
 	if err != nil {
-		logger.Error(
-			"Failed to publish job to indexer queue; returning the URL to the frontier",
-			"url", page.URL, "error", err,
-		)
+		logger.Error("Failed to publish job to indexer queue; returning the URL to the frontier",
+			"url", page.URL, "error", err)
 		s.dropChannel(crawler_id)
-		// A broker outage is not this URL's fault, so it must not spend the
-		// page's fetch-attempt budget (which would retire it permanently).
 		s.deferCrawl(ctx, rawUrl, logger)
 		return
 	}

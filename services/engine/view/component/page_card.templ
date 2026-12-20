@@ -41,7 +41,6 @@ templ PageCard(page *model.Page) {
     </article>
 }
 
-
 func getTitle(page *model.Page) string {
     if page.MetaData.Title != "" {
         return page.MetaData.Title
@@ -66,7 +65,6 @@ func getKeywords(page *model.Page) string {
     return strings.Join(page.MetaData.Keywords, ", ")
 }
 
-// initial is the fallback favicon. A byte index would panic on an empty URL.
 func initial(u string) string {
     for _, r := range u {
         return strings.ToUpper(string(r))
@@ -74,12 +72,6 @@ func initial(u string) string {
     return "?"
 }
 
-// getIcon returns a safe, absolute favicon URL, or "" when the page did not
-// provide a usable HTTPS/HTTP icon.
-//
-// Icon links come from crawled metadata. Only absolute http(s) URLs and
-// same-origin relative paths are accepted; a javascript: or data: URL must never
-// reach an <img src>, and an empty value must not index Icons[0].
 func getIcon(page *model.Page) string {
     if len(page.MetaData.Icons) == 0 {
         return ""

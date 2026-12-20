@@ -45,7 +45,6 @@ func main() {
 	e.HTTPErrorHandler = handlers.HandleError
 	e.Use(echoMiddleware.Recover())
 	e.Use(echoMiddleware.RequestID())
-	// Log path only: the stock RequestLogger logs the full URI, including search terms.
 	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
 			started := time.Now()
@@ -54,12 +53,8 @@ func main() {
 			if response, ok := c.Response().(*echo.Response); ok {
 				status = response.Status
 			}
-			e.Logger.Info("request",
-				"method", c.Request().Method,
-				"path", c.Request().URL.Path,
-				"status", status,
-				"latency", time.Since(started).String(),
-			)
+			e.Logger.Info("request", "method", c.Request().Method, "path", c.Request().URL.Path,
+				"status", status, "latency", time.Since(started).String())
 			return err
 		}
 	})

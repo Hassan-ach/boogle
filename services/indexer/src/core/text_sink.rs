@@ -12,28 +12,14 @@ use html5ever::{
     tendril::{StrTendril, TendrilSink},
 };
 
-/// Extracts word frequencies from an HTML document.
-///
-/// A `TreeSink` is used rather than a string-stripping pass because the tokenizer
-/// alone reveals where text is actually separated: stripping tags would join the
-/// words either side of a `<div>` into one.
 pub fn parse(html: String) -> Result<HashMap<String, u32>, Error> {
     parse_document(TextSink::new(), Default::default())
         .from_utf8()
         .read_from(&mut Cursor::new(html.as_bytes()))
 }
 
-#[derive(Debug, Clone)]
-enum Node {
-    Element(QualName),
-}
+type Handle = Rc<QualName>;
 
-type Handle = Rc<Node>;
-
-/// A `TreeSink` that keeps only the word counts and discards the tree it is fed.
-///
-/// `words` is the result. `pending` and `boundary` exist only to rejoin words the
-/// tokenizer split; see `process_text`.
 #[derive(Debug)]
 struct TextSink {
     words: RefCell<HashMap<String, u32>>,
@@ -48,15 +34,10 @@ impl TextSink {
             words: RefCell::new(HashMap::new()),
             pending: RefCell::new(String::new()),
             boundary: Cell::new(false),
-            doc: Handle::new(Node::Element(QualName::new(None, ns!(), local_name!("")))),
+            doc: Handle::new(QualName::new(None, ns!(), local_name!(""))),
         }
     }
 
-    /// Counts one whitespace-delimited token.
-    ///
-    /// Punctuation is trimmed first, then the token is dropped unless it is
-    /// entirely alphabetic: the index stores words, so numbers and identifiers
-    /// such as `utf8` would otherwise become their own low-value entries.
     fn ingest(words: &mut HashMap<String, u32>, raw_word: &str) {
         let word = raw_word.trim_matches(is_word_punctuation);
 
@@ -73,16 +54,6 @@ impl TextSink {
         *words.entry(word).or_insert(0) += 1;
     }
 
-    /// Feeds one chunk of character data, keeping any partial trailing word in
-    /// `pending`.
-    ///
-    /// html5ever delivers text in chunks that can fall anywhere, including in the
-    /// middle of a word: `<b>ex</b>ample` arrives as two chunks. Without `pending`
-    /// that would be indexed as "ex" and "ample", so the trailing partial word is
-    /// held back until more text or a boundary confirms it.
-    ///
-    /// `boundary` records that a non-text node intervened. Without it, text on
-    /// either side of a `<div>` would be concatenated into one bogus word.
     fn process_text(&self, text: &str) {
         let mut pending = self.pending.borrow_mut();
 
@@ -146,21 +117,20 @@ impl TreeSink for TextSink {
     }
 
     fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
-        let Node::Element(name) = target.as_ref();
-        name
+        target.as_ref()
     }
 
     fn create_element(&self, name: QualName, _: Vec<Attribute>, _: ElementFlags) -> Self::Handle {
         self.boundary.set(true);
-        Handle::new(Node::Element(name))
+        Handle::new(name)
     }
 
     fn create_comment(&self, _text: StrTendril) -> Self::Handle {
-        Handle::new(Node::Element(QualName::new(None, ns!(), local_name!(""))))
+        Handle::new(QualName::new(None, ns!(), local_name!("")))
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Self::Handle {
-        Handle::new(Node::Element(QualName::new(None, ns!(), local_name!("pi"))))
+        Handle::new(QualName::new(None, ns!(), local_name!("pi")))
     }
 
     fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
@@ -168,10 +138,7 @@ impl TreeSink for TextSink {
             return;
         };
 
-        let Node::Element(name) = parent.as_ref();
-        let local = name.local.as_ref();
-
-        if local == "script" || local == "style" {
+        if matches!(parent.local.as_ref(), "script" | "style") {
             return;
         }
 
@@ -199,11 +166,7 @@ impl TreeSink for TextSink {
     fn pop(&self, _node: &Self::Handle) {}
 
     fn get_template_contents(&self, _: &Self::Handle) -> Self::Handle {
-        Handle::new(Node::Element(QualName::new(
-            None,
-            ns!(),
-            local_name!("template"),
-        )))
+        Handle::new(QualName::new(None, ns!(), local_name!("template")))
     }
 
     fn same_node(&self, a: &Self::Handle, b: &Self::Handle) -> bool {

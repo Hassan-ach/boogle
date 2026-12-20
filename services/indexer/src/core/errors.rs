@@ -50,8 +50,7 @@ pub type AppError = IndexerError;
 
 impl From<sqlx::Error> for IndexerError {
     fn from(err: sqlx::Error) -> Self {
-        let db_err = DatabaseError::SqlxError(err);
-        IndexerError::Database(db_err)
+        DatabaseError::SqlxError(err).into()
     }
 }
 

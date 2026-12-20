@@ -5,11 +5,6 @@ import "github.com/Hassan-ach/boogle/services/engine/view/layout"
 import "github.com/Hassan-ach/boogle/services/engine/view/component"
 import "github.com/Hassan-ach/boogle/services/engine/view/page/result/tab"
 
-// ShowAll renders the search results.
-//
-// #results is the htmx swap target, so the full page renders it once and the
-// partial response renders only its inner content. Pagination lives inside it,
-// which is what keeps page navigation inside the swapped region.
 templ ShowAll(pages []*model.Page, totalResults int, totalPages int, currentPage int, isHtmx bool) {
     if isHtmx {
         @tab.All(pages, totalResults, totalPages, currentPage)

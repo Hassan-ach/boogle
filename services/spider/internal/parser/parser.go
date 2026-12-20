@@ -20,10 +20,7 @@ type Parser struct {
 }
 
 func NewParser(client *http.Client, logger *utils.Logger) *Parser {
-	return &Parser{
-		Client: client,
-		log:    logger.With("component", "parser"),
-	}
+	return &Parser{Client: client, log: logger.With("component", "parser")}
 }
 
 func (p *Parser) ParseHTML(r io.Reader, baseURL string) (*entity.Page, error) {
@@ -48,17 +45,9 @@ func (p *Parser) ParseHTML(r io.Reader, baseURL string) (*entity.Page, error) {
 	}
 	c.Meta.CrawledAt = time.Now()
 
-	p.log.Info(
-		"",
-		"links_found",
-		len(c.Links),
-		"images_found",
-		len(c.Imags),
-	)
+	p.log.Info("", "links_found", len(c.Links), "images_found", len(c.Imags))
 
 	return &entity.Page{
-		// Identity is the URL the spider fetched. Everything the document claims
-		// about its own address stays in metadata.
 		URL:      baseURL,
 		MetaData: c.Meta,
 		Links: utils.NewSetFromSlice(
